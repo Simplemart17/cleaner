@@ -206,6 +206,7 @@ struct DashboardView: View {
                     : "\(fileScanner.largeFiles.count) large files found"
             )
 #if os(macOS)
+            toolCard(.storageMap, subtitle: "Every file drawn to scale")
             toolCard(
                 .caches, subtitle: cacheScanner.entries.isEmpty
                     ? "Caches, logs, Xcode junk, Trash"

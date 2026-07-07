@@ -7,6 +7,7 @@ struct CleanerApp: App {
 #if os(macOS)
     @State private var cacheScanner = CacheScanner()
     @State private var launchItems = LaunchItemsScanner()
+    @State private var diskMap = DiskMapScanner()
 #endif
 
     var body: some Scene {
@@ -17,6 +18,7 @@ struct CleanerApp: App {
 #if os(macOS)
                 .environment(cacheScanner)
                 .environment(launchItems)
+                .environment(diskMap)
                 .frame(minWidth: 900, minHeight: 620)
 #endif
                 .tint(Theme.accent)

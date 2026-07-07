@@ -6,6 +6,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
     case duplicateFiles
     case largeFiles
 #if os(macOS)
+    case storageMap
     case caches
     case startupItems
 #endif
@@ -20,6 +21,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
         case .duplicateFiles: return "Duplicate Files"
         case .largeFiles: return "Large Files"
 #if os(macOS)
+        case .storageMap: return "Storage Map"
         case .caches: return "Caches & Junk"
         case .startupItems: return "Startup Items"
 #endif
@@ -34,6 +36,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
         case .duplicateFiles: return "doc.on.doc"
         case .largeFiles: return "shippingbox"
 #if os(macOS)
+        case .storageMap: return "square.grid.3x3.topleft.filled"
         case .caches: return "trash.slash"
         case .startupItems: return "power"
 #endif
@@ -56,6 +59,7 @@ struct ContentView: View {
                     row(.duplicateFiles)
                     row(.largeFiles)
 #if os(macOS)
+                    row(.storageMap)
                     row(.caches)
 #endif
                 }
@@ -95,6 +99,7 @@ struct ContentView: View {
         case .duplicateFiles: DuplicateFilesView()
         case .largeFiles: LargeFilesView()
 #if os(macOS)
+        case .storageMap: StorageMapView()
         case .caches: CachesView()
         case .startupItems: StartupItemsView()
 #endif

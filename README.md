@@ -10,6 +10,7 @@ One shared codebase, two targets:
 | Duplicate & similar photos (perceptual hash), screenshots, large videos | ✅ | ✅ |
 | Duplicate files by content (SHA-256, any folder) | ✅ | ✅ |
 | Large-file finder | ✅ | ✅ |
+| Storage Map — zoomable treemap of any folder, every file drawn to scale | — | ✅ |
 | Caches, logs, Xcode junk, old device backups, Trash | — | ✅ |
 | Startup items audit (launch agents/daemons) + disable | — | ✅ |
 | Live memory pressure, swap, CPU load, heaviest processes | — | ✅ |
