@@ -14,12 +14,10 @@ struct LargeFilesView: View {
                     icon: "shippingbox",
                     title: "Find your biggest files",
                     message: "Large files free the most space with the least work. Pick a folder — old videos, installers, and archives usually top the list."
-                )
-                .overlay(alignment: .bottom) {
+                ) {
                     ScanButton(title: "Choose Folder to Scan", systemImage: "folder.badge.gearshape") {
                         pickingFolder = true
                     }
-                    .padding(.bottom, 60)
                 }
             case .scanning:
                 VStack(spacing: 14) {

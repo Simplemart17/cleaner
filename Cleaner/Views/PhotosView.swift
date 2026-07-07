@@ -14,12 +14,10 @@ struct PhotosView: View {
                     icon: "photo.on.rectangle.angled",
                     title: "Find duplicate photos",
                     message: "Cleaner compares every photo visually to catch exact copies and near-identical shots, plus screenshots and large videos. Deleted items go to Recently Deleted for 30 days."
-                )
-                .overlay(alignment: .bottom) {
+                ) {
                     ScanButton(title: "Scan Photo Library", systemImage: "sparkle.magnifyingglass") {
                         Task { await scanner.scan() }
                     }
-                    .padding(.bottom, 60)
                 }
             case .denied:
                 EmptyState(

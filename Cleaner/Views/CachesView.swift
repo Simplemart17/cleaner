@@ -21,12 +21,10 @@ struct CachesView: View {
                     icon: "trash.slash",
                     title: "Find reclaimable junk",
                     message: "Cleaner measures app caches, logs, Xcode build products, old device backups, and the Trash. Caches are rebuilt by apps automatically — quit heavy apps before cleaning."
-                )
-                .overlay(alignment: .bottom) {
+                ) {
                     ScanButton(title: "Scan for Junk", systemImage: "sparkle.magnifyingglass") {
                         Task { await scanner.scan() }
                     }
-                    .padding(.bottom, 60)
                 }
             } else {
                 results

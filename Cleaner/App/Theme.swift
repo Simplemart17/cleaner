@@ -139,17 +139,34 @@ struct SegmentBar: View {
     }
 }
 
-struct EmptyState: View {
+struct EmptyState<Actions: View>: View {
     let icon: String
     let title: String
     let message: String
+    @ViewBuilder let actions: Actions
+
+    init(icon: String, title: String, message: String, @ViewBuilder actions: () -> Actions) {
+        self.icon = icon
+        self.title = title
+        self.message = message
+        self.actions = actions()
+    }
 
     var body: some View {
         ContentUnavailableView {
             Label(title, systemImage: icon)
         } description: {
             Text(message)
+        } actions: {
+            actions
+                .padding(.top, 8)
         }
+    }
+}
+
+extension EmptyState where Actions == EmptyView {
+    init(icon: String, title: String, message: String) {
+        self.init(icon: icon, title: title, message: message) { EmptyView() }
     }
 }
 
@@ -168,6 +185,7 @@ struct ScanButton: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
+        .fixedSize()
     }
 }
 

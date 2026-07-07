@@ -15,12 +15,10 @@ struct DuplicateFilesView: View {
                     icon: "doc.on.doc",
                     title: "Find duplicate files",
                     message: "Pick a folder and Cleaner compares file contents byte for byte — names don't matter. Works on Documents, Downloads, iCloud Drive, or a whole home folder."
-                )
-                .overlay(alignment: .bottom) {
+                ) {
                     ScanButton(title: "Choose Folder to Scan", systemImage: "folder.badge.gearshape") {
                         pickingFolder = true
                     }
-                    .padding(.bottom, 60)
                 }
             case .scanning:
                 VStack(spacing: 14) {

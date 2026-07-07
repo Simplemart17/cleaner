@@ -10,3 +10,5 @@ xcuserdata/
 *.xcuserstate
 
 .DS_Store
+
+.history

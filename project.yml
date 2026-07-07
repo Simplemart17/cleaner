@@ -1,6 +1,6 @@
 name: Cleaner
 options:
-  bundleIdPrefix: ca.abmtax
+  bundleIdPrefix: dev.simplemart
   createIntermediateGroups: true
 settings:
   base:
@@ -27,7 +27,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: ca.abmtax.cleaner
+        PRODUCT_BUNDLE_IDENTIFIER: dev.simplemart.cleaner
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -44,7 +44,7 @@ targets:
         NSPhotoLibraryUsageDescription: Cleaner scans your photo library to find duplicate and similar photos, screenshots, and large videos so you can review and delete them to free up space.
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: ca.abmtax.cleaner.mac
+        PRODUCT_BUNDLE_IDENTIFIER: dev.simplemart.cleaner.mac
         CODE_SIGN_IDENTITY: "-"
         ENABLE_HARDENED_RUNTIME: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

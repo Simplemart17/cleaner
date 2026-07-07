@@ -92,8 +92,7 @@ struct StorageMapView: View {
                     icon: "square.grid.3x3.topleft.filled",
                     title: "See where the space went",
                     message: "Every file and folder drawn to scale — the big rectangles are your big problems. Click a folder to zoom in. macOS may ask permission for Desktop, Documents, and Downloads on the first scan."
-                )
-                .overlay(alignment: .bottom) {
+                ) {
                     HStack(spacing: 12) {
                         ScanButton(title: "Map Home Folder", systemImage: "house") {
                             Task {
@@ -106,7 +105,6 @@ struct StorageMapView: View {
                         Button("Choose Folder…") { pickingFolder = true }
                             .controlSize(.large)
                     }
-                    .padding(.bottom, 60)
                 }
             case .scanning:
                 VStack(spacing: 14) {

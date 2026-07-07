@@ -20,12 +20,10 @@ struct StartupItemsView: View {
                     icon: "power",
                     title: "Audit startup items",
                     message: "Background agents that start at login are the most common reason a Mac feels slow. See everything that launches automatically and disable what you don't recognize or need."
-                )
-                .overlay(alignment: .bottom) {
+                ) {
                     ScanButton(title: "Scan Startup Items", systemImage: "sparkle.magnifyingglass") {
                         Task { await scanner.scan() }
                     }
-                    .padding(.bottom, 60)
                 }
             } else {
                 results
