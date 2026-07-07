@@ -4,7 +4,8 @@ import Foundation
 struct CacheEntry: Identifiable {
     let url: URL
     let name: String
-    let bytes: Int64
+    /// Mutable so partially cleaned entries can shrink to their remainder.
+    var bytes: Int64
     let category: String
     /// Entries like the Trash are deleted permanently instead of trashed.
     let permanentDelete: Bool
@@ -88,54 +89,72 @@ final class CacheScanner {
         scanning = false
     }
 
+    /// Returns bytes freed, or nil when another clean is still running.
     @discardableResult
-    func clean(_ selection: [CacheEntry]) async -> Int64 {
-        guard !cleaning else { return 0 }
+    func clean(_ selection: [CacheEntry]) async -> Int64? {
+        guard !cleaning else { return nil }
         cleaning = true
         defer { cleaning = false }
 
         var freed: Int64 = 0
         var failures: [String] = []
+        var partials: [String] = []
         // Empty the Trash first: otherwise entries trashed earlier in this
         // same batch would be permanently destroyed moments later.
         let ordered = selection.sorted { $0.permanentDelete && !$1.permanentDelete }
         for entry in ordered {
-            let ok = await Task.detached(priority: .userInitiated) {
+            let result = await Task.detached(priority: .userInitiated) {
                 Self.remove(entry: entry)
             }.value
-            if ok {
-                freed += entry.bytes
+            freed += result.freed
+            if result.complete {
                 entries.removeAll { $0.id == entry.id }
+            } else if result.freed > 0 {
+                // In-use items stayed behind — keep the row at its remainder.
+                if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+                    entries[index].bytes = max(0, entry.bytes - result.freed)
+                }
+                partials.append(entry.name)
             } else {
                 failures.append(entry.name)
             }
         }
         if !failures.isEmpty {
-            lastError = "Could not fully remove: \(failures.joined(separator: ", "))"
+            lastError = "Could not remove: \(failures.joined(separator: ", "))"
+        } else if !partials.isEmpty {
+            lastError = "Some in-use files were skipped in: \(partials.joined(separator: ", ")). Quit apps and clean again for the rest."
         }
         lastFreedBytes += freed
         return freed
     }
 
-    nonisolated private static func remove(entry: CacheEntry) -> Bool {
+    nonisolated private static func remove(entry: CacheEntry) -> (freed: Int64, complete: Bool) {
         let fm = FileManager.default
         if entry.permanentDelete {
             // Emptying the Trash: remove its contents, keep the folder.
-            // Best effort — one locked item shouldn't abort the rest.
+            // Best effort — one locked item shouldn't abort the rest, and
+            // what was removed still counts as freed.
             let children = (try? fm.contentsOfDirectory(
                 at: entry.url, includingPropertiesForKeys: nil
             )) ?? []
+            var freed: Int64 = 0
             var failed = 0
             for child in children {
-                do { try fm.removeItem(at: child) } catch { failed += 1 }
+                let childSize = directorySize(child)
+                do {
+                    try fm.removeItem(at: child)
+                    freed += childSize
+                } catch {
+                    failed += 1
+                }
             }
-            return failed == 0
+            return (freed, failed == 0)
         } else {
             do {
                 try fm.trashItem(at: entry.url, resultingItemURL: nil)
-                return true
+                return (entry.bytes, true)
             } catch {
-                return false
+                return (0, false)
             }
         }
     }

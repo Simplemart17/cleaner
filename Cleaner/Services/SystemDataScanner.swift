@@ -4,7 +4,8 @@ import Foundation
 struct SystemDataEntry: Identifiable {
     let url: URL
     let name: String
-    let bytes: Int64
+    /// Mutable so partially cleaned entries can shrink to their remainder.
+    var bytes: Int64
     let category: String
     /// This app can clean it directly (trash or clear contents) as the user.
     let cleanable: Bool
@@ -51,8 +52,9 @@ final class SystemDataScanner {
     /// honestly we can frame snapshot deletion.
     var hasBackupDestination = false
     var fullDiskAccess = true
-    /// Serializes destructive operations so buttons can't re-fire mid-run.
-    private var busy = false
+    /// Serializes destructive operations so buttons can't re-fire mid-run;
+    /// views observe it to disable destructive controls.
+    private(set) var busy = false
 
     var cleanableBytes: Int64 {
         entries.filter(\.cleanable).map(\.bytes).reduce(0, +)
@@ -93,26 +95,35 @@ final class SystemDataScanner {
         scanning = false
     }
 
+    /// Returns bytes freed, or nil when another operation is still running.
     @discardableResult
-    func clean(_ selection: [SystemDataEntry]) async -> Int64 {
-        guard !busy else { return 0 }
+    func clean(_ selection: [SystemDataEntry]) async -> Int64? {
+        guard !busy else { return nil }
         busy = true
         defer { busy = false }
         var freed: Int64 = 0
         var failures: [String] = []
+        var partials: [String] = []
         for entry in selection where entry.cleanable {
-            let ok = await Task.detached(priority: .userInitiated) {
+            let result = await Task.detached(priority: .userInitiated) {
                 Self.remove(entry: entry)
             }.value
-            if ok {
-                freed += entry.bytes
+            freed += result.freed
+            if result.complete {
                 entries.removeAll { $0.id == entry.id }
+            } else if result.freed > 0 {
+                if let index = entries.firstIndex(where: { $0.id == entry.id }) {
+                    entries[index].bytes = max(0, entry.bytes - result.freed)
+                }
+                partials.append(entry.name)
             } else {
                 failures.append(entry.name)
             }
         }
         if !failures.isEmpty {
             lastError = "Could not clean: \(failures.prefix(4).joined(separator: ", "))"
+        } else if !partials.isEmpty {
+            lastError = "Some in-use files were skipped in: \(partials.joined(separator: ", ")). Quit apps and clean again for the rest."
         }
         lastFreedBytes += freed
         return freed
@@ -125,7 +136,10 @@ final class SystemDataScanner {
     /// Explicit keep-N is the only implementation that can honestly match a
     /// "keep recent" label — tmutil's own thinning is opaque.
     func thinSnapshots() async {
-        guard !busy else { return }
+        guard !busy else {
+            lastActionMessage = "Another operation is still running — try again when it finishes."
+            return
+        }
         busy = true
         defer { busy = false }
         lastActionMessage = nil
@@ -148,7 +162,10 @@ final class SystemDataScanner {
 
     /// Deletes every local Time Machine snapshot (admin password prompt).
     func deleteAllSnapshots() async {
-        guard !busy else { return }
+        guard !busy else {
+            lastActionMessage = "Another operation is still running — try again when it finishes."
+            return
+        }
         busy = true
         defer { busy = false }
         lastActionMessage = nil
@@ -169,7 +186,10 @@ final class SystemDataScanner {
     /// Erases the unified logging store (admin password prompt) — often
     /// several GB under /private/var/db/diagnostics.
     func eraseUnifiedLogs() async {
-        guard !busy else { return }
+        guard !busy else {
+            lastActionMessage = "Another operation is still running — try again when it finishes."
+            return
+        }
         busy = true
         defer { busy = false }
         lastActionMessage = nil
@@ -327,25 +347,34 @@ final class SystemDataScanner {
         return results.sorted { $0.bytes > $1.bytes }
     }
 
-    nonisolated private static func remove(entry: SystemDataEntry) -> Bool {
+    nonisolated private static func remove(entry: SystemDataEntry) -> (freed: Int64, complete: Bool) {
         let fm = FileManager.default
         if entry.clearContentsOnly {
-            // Best effort: some files are locked or in use. Report success
-            // only when everything went, so partial cleans stay visible.
+            // Best effort: some files are locked or in use. What was removed
+            // still counts as freed; the remainder stays visible.
             let children = (try? fm.contentsOfDirectory(
                 at: entry.url, includingPropertiesForKeys: nil
             )) ?? []
+            var freed: Int64 = 0
             var failed = 0
             for child in children {
-                do { try fm.removeItem(at: child) } catch { failed += 1 }
+                let childSize = CacheScanner.directorySize(child)
+                do {
+                    try fm.removeItem(at: child)
+                    freed += childSize
+                } catch {
+                    failed += 1
+                }
             }
-            return failed == 0
+            return (freed, failed == 0)
         } else {
+            // Trash only — a cache that can't be trashed is reported, never
+            // silently deleted forever.
             do {
                 try fm.trashItem(at: entry.url, resultingItemURL: nil)
-                return true
+                return (entry.bytes, true)
             } catch {
-                return (try? fm.removeItem(at: entry.url)) != nil
+                return (0, false)
             }
         }
     }

@@ -198,7 +198,11 @@ struct PhotosView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 10) {
                                 ForEach(group.assets, id: \.localIdentifier) { asset in
-                                    thumbnail(asset, keepBadge: asset.localIdentifier == bestAsset(in: group))
+                                    thumbnail(
+                                        asset,
+                                        keepBadge: asset.localIdentifier == bestAsset(in: group),
+                                        group: group
+                                    )
                                 }
                             }
                         }
@@ -248,7 +252,9 @@ struct PhotosView: View {
         }
     }
 
-    private func thumbnail(_ asset: PHAsset, keepBadge: Bool) -> some View {
+    private func thumbnail(
+        _ asset: PHAsset, keepBadge: Bool, group: PhotoDuplicateGroup? = nil
+    ) -> some View {
         let isSelected = selected.contains(asset.localIdentifier)
         return AssetThumbnail(asset: asset)
             .overlay(alignment: .topTrailing) {
@@ -279,6 +285,15 @@ struct PhotosView: View {
             .onTapGesture {
                 if isSelected {
                     selected.remove(asset.localIdentifier)
+                } else if let group, group.isExact {
+                    // Exact duplicates exist to dedupe, not to erase the
+                    // photo entirely — one copy must stay unselected.
+                    if group.assets.contains(where: {
+                        $0.localIdentifier != asset.localIdentifier
+                            && !selected.contains($0.localIdentifier)
+                    }) {
+                        selected.insert(asset.localIdentifier)
+                    }
                 } else {
                     selected.insert(asset.localIdentifier)
                 }
@@ -317,8 +332,15 @@ struct PhotosView: View {
     }
 
     private func deleteSelected() {
-        let assets = selectedAssets
-        let bytes = selectedBytes
+        // Defense in depth: never let a stale selection erase every copy in
+        // an exact-duplicate group.
+        var toDelete = selected
+        for group in scanner.exactGroups
+        where group.assets.allSatisfy({ toDelete.contains($0.localIdentifier) }) {
+            toDelete.remove(bestAsset(in: group))
+        }
+        let assets = selectedAssets.filter { toDelete.contains($0.localIdentifier) }
+        let bytes = assets.reduce(Int64(0)) { $0 + scanner.bytes(for: $1.localIdentifier) }
         Task {
             if await scanner.delete(assets: assets) {
                 CleanupLedger.shared.record(freed: bytes)

@@ -49,6 +49,7 @@ final class FileScanner {
 
     private var scopedURL: URL?
     private var cancelFlag: CancelFlag?
+    private var deleting = false
 
     private static let largeFileMinimumBytes: Int64 = 25_000_000
     private static let largeFileLimit = 200
@@ -129,6 +130,9 @@ final class FileScanner {
     /// providers) fall back to immediate deletion, and that is reported.
     @discardableResult
     func delete(files: [ScannedFile]) async -> Int64 {
+        guard !deleting else { return 0 }
+        deleting = true
+        defer { deleting = false }
         let outcome = await Task.detached(priority: .userInitiated) {
             Self.performDelete(files: files)
         }.value
@@ -250,6 +254,7 @@ final class FileScanner {
             // Stage 2: hash only the first 128 KB to cheaply separate files.
             var byPartial: [String: [ScannedFile]] = [:]
             for file in candidates {
+                if cancel.isCancelled { return groups }
                 guard let partial = sha256(of: file.url, limit: partialHashLimit) else { continue }
                 byPartial[partial, default: []].append(file)
                 hashed += 1
@@ -269,9 +274,9 @@ final class FileScanner {
                 }
                 // Stage 3: full-content hash confirms true duplicates.
                 for sampleBucket in sampleBuckets {
-                    if cancel.isCancelled { return groups }
                     var byFull: [String: [ScannedFile]] = [:]
                     for file in sampleBucket {
+                        if cancel.isCancelled { return groups }
                         guard let full = sha256(of: file.url, limit: nil) else { continue }
                         byFull[full, default: []].append(file)
                     }
@@ -292,13 +297,25 @@ final class FileScanner {
 
         var hasher = SHA256()
         var remaining = limit ?? Int.max
+        var totalRead = 0
         let chunkSize = 1024 * 1024
         while remaining > 0 {
-            let toRead = min(chunkSize, remaining)
-            guard let data = try? handle.read(upToCount: toRead), !data.isEmpty else { break }
+            let data: Data?
+            do {
+                data = try handle.read(upToCount: min(chunkSize, remaining))
+            } catch {
+                // A read error is not EOF. Emitting a checksum here would let
+                // two different unreadable files "match" as exact duplicates.
+                return nil
+            }
+            guard let data, !data.isEmpty else { break }
             hasher.update(data: data)
             remaining -= data.count
+            totalRead += data.count
         }
+        // Nothing readable (dataless iCloud file, truncated since listing) —
+        // refuse to produce a comparable hash.
+        guard totalRead > 0 else { return nil }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

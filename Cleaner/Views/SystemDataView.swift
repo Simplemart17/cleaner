@@ -8,7 +8,6 @@ struct SystemDataView: View {
     @State private var confirmingSnapshotDelete = false
     @State private var confirmingSnapshotThin = false
     @State private var confirmingLogErase = false
-    @State private var workingOnSnapshots = false
 
     var body: some View {
         Group {
@@ -26,8 +25,14 @@ struct SystemDataView: View {
                     title: "Open up System Data",
                     message: "Settings lumps snapshots, hidden app caches, logs, temp files, and VM disks into one \"System Data\" number with no way to see inside. Cleaner measures each piece, cleans what's safe, and explains the rest."
                 ) {
-                    ScanButton(title: "Probe System Data", systemImage: "sparkle.magnifyingglass") {
-                        Task { await scanner.scan() }
+                    VStack(spacing: 12) {
+                        ScanButton(title: "Probe System Data", systemImage: "sparkle.magnifyingglass") {
+                            Task { await scanner.scan() }
+                        }
+                        if !scanner.fullDiskAccess {
+                            FullDiskAccessBanner()
+                                .frame(maxWidth: 520)
+                        }
                     }
                 }
             } else {
@@ -62,11 +67,7 @@ struct SystemDataView: View {
             titleVisibility: .visible
         ) {
             Button("Delete all snapshots", role: .destructive) {
-                workingOnSnapshots = true
-                Task {
-                    await scanner.deleteAllSnapshots()
-                    workingOnSnapshots = false
-                }
+                Task { await scanner.deleteAllSnapshots() }
             }
         } message: {
             Text(scanner.hasBackupDestination
@@ -79,11 +80,7 @@ struct SystemDataView: View {
             titleVisibility: .visible
         ) {
             Button("Keep newest \(SystemDataScanner.thinKeepCount), delete the rest", role: .destructive) {
-                workingOnSnapshots = true
-                Task {
-                    await scanner.thinSnapshots()
-                    workingOnSnapshots = false
-                }
+                Task { await scanner.thinSnapshots() }
             }
         } message: {
             Text("Removes all but the \(SystemDataScanner.thinKeepCount) newest snapshots. Older restore points are gone permanently.")
@@ -138,6 +135,7 @@ struct SystemDataView: View {
                 ) {
                     confirmingClean = true
                 }
+                .disabled(scanner.busy)
             }
         }
     }
@@ -193,7 +191,7 @@ struct SystemDataView: View {
                             }
                         }
                         Spacer()
-                        if workingOnSnapshots {
+                        if scanner.busy {
                             ProgressView().controlSize(.small)
                         } else {
                             Button("Thin (keep newest \(SystemDataScanner.thinKeepCount))") {
@@ -238,6 +236,7 @@ struct SystemDataView: View {
                     confirmingLogErase = true
                 }
                 .controlSize(.small)
+                .disabled(scanner.busy)
             }
             Text(Format.bytes(entry.bytes))
                 .font(.subheadline.weight(.semibold))
@@ -266,7 +265,7 @@ struct SystemDataView: View {
     private func cleanSelected() {
         let entries = scanner.entries.filter { selected.contains($0.id) && $0.cleanable }
         Task {
-            let freed = await scanner.clean(entries)
+            guard let freed = await scanner.clean(entries) else { return }
             CleanupLedger.shared.record(freed: freed)
             selected.removeAll()
         }

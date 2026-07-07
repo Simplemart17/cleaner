@@ -369,22 +369,33 @@ struct StorageMapView: View {
             trashError = "\(node.name) is a system-critical folder — Cleaner won't delete it. Zoom in and remove specific items instead."
             return
         }
-        do {
-            try FileManager.default.trashItem(at: node.url, resultingItemURL: nil)
-        } catch {
-            trashError = "\(node.name): \(error.localizedDescription)"
-            return
+        Task {
+            // Trashing a large tree can take seconds — keep it off the
+            // main thread.
+            let url = node.url
+            let error: String? = await Task.detached(priority: .userInitiated) {
+                do {
+                    try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            if let error {
+                trashError = "\(node.name): \(error)"
+                return
+            }
+            CleanupLedger.shared.record(freed: node.size)
+            current?.children.removeAll { $0.id == node.id }
+            scanner.root?.size -= node.size
+            for ancestor in path {
+                ancestor.size -= node.size
+            }
+            if selectedNode?.id == node.id {
+                selectedNode = nil
+            }
+            version += 1
         }
-        CleanupLedger.shared.record(freed: node.size)
-        current?.children.removeAll { $0.id == node.id }
-        scanner.root?.size -= node.size
-        for ancestor in path {
-            ancestor.size -= node.size
-        }
-        if selectedNode?.id == node.id {
-            selectedNode = nil
-        }
-        version += 1
     }
 }
 #endif

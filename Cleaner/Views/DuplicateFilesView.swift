@@ -176,9 +176,13 @@ struct DuplicateFilesView: View {
         }
     }
 
-    /// Selects every copy except the oldest one in each group.
+    /// Selects every copy except the oldest one in each group — and clears
+    /// the keeper if a manual tap had selected it, so the promise holds.
     private func autoSelect() {
         for group in scanner.duplicateGroups {
+            if let keeper = group.files.first {
+                selected.remove(keeper.url)
+            }
             for file in group.files.dropFirst() {
                 selected.insert(file.url)
             }

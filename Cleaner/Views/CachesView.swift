@@ -118,6 +118,7 @@ struct CachesView: View {
                 ) {
                     confirmingClean = true
                 }
+                .disabled(scanner.cleaning)
             }
         }
     }
@@ -163,7 +164,7 @@ struct CachesView: View {
     private func cleanSelected() {
         let entries = scanner.entries.filter { selected.contains($0.id) }
         Task {
-            let freed = await scanner.clean(entries)
+            guard let freed = await scanner.clean(entries) else { return }
             CleanupLedger.shared.record(freed: freed)
             selected.removeAll()
         }

@@ -63,6 +63,8 @@ final class PhotoScanner {
     private(set) var sizeByID: [String: Int64] = [:]
 
     private var cancelFlag: CancelFlag?
+    /// High-water mark for progress callbacks, which complete out of order.
+    private var analyzedHigh = 0
 
     var reclaimableBytes: Int64 {
         exactGroups.map(\.reclaimableBytes).reduce(0, +)
@@ -84,10 +86,19 @@ final class PhotoScanner {
         phase = .scanning
         progress = 0
         progressText = "Requesting access…"
+        // Installed before any await so Cancel works from the first moment.
+        let cancel = CancelFlag()
+        cancelFlag = cancel
+        analyzedHigh = 0
 
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
             phase = .denied
+            return
+        }
+        if cancel.isCancelled {
+            phase = .idle
+            progressText = ""
             return
         }
 
@@ -99,27 +110,38 @@ final class PhotoScanner {
         sizeByID = [:]
         unanalyzedCount = 0
         lastError = nil
-        let cancel = CancelFlag()
-        cancelFlag = cancel
 
-        let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        let images = PHAsset.fetchAssets(with: .image, options: options)
-        let videos = PHAsset.fetchAssets(with: .video, options: options)
-
-        var imageAssets: [PHAsset] = []
-        imageAssets.reserveCapacity(images.count)
-        images.enumerateObjects { asset, _, _ in imageAssets.append(asset) }
-        var videoAssets: [PHAsset] = []
-        videoAssets.reserveCapacity(videos.count)
-        videos.enumerateObjects { asset, _, _ in videoAssets.append(asset) }
+        // Materializing tens of thousands of PHAssets is fetch work — keep
+        // it off the main actor.
+        let (imageAssets, videoAssets) = await Task.detached(priority: .userInitiated) {
+            () -> ([PHAsset], [PHAsset]) in
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let images = PHAsset.fetchAssets(with: .image, options: options)
+            let videos = PHAsset.fetchAssets(with: .video, options: options)
+            var imageAssets: [PHAsset] = []
+            imageAssets.reserveCapacity(images.count)
+            images.enumerateObjects { asset, _, _ in imageAssets.append(asset) }
+            var videoAssets: [PHAsset] = []
+            videoAssets.reserveCapacity(videos.count)
+            videos.enumerateObjects { asset, _, _ in videoAssets.append(asset) }
+            return (imageAssets, videoAssets)
+        }.value
+        if cancel.isCancelled {
+            phase = .idle
+            progressText = ""
+            return
+        }
 
         let total = imageAssets.count
         let analysis = await Task.detached(priority: .userInitiated) {
             Self.analyze(assets: imageAssets, cancel: cancel) { done in
                 Task { @MainActor [weak self] in
                     guard let self, self.phase == .scanning else { return }
-                    self.progress = max(self.progress, total > 0 ? Double(done) / Double(total) : 1)
+                    // Completion callbacks race; only ever move forward.
+                    guard done > self.analyzedHigh else { return }
+                    self.analyzedHigh = done
+                    self.progress = total > 0 ? Double(done) / Double(total) : 1
                     self.progressText = "Analyzed \(min(done, total)) of \(total) photos"
                 }
             }
@@ -210,6 +232,8 @@ final class PhotoScanner {
         var hashes: [(index: Int, hash: UInt64)]
         var screenshots: [LargeMediaItem]
         var sizes: [String: Int64]
+        /// Only images whose pixels couldn't be loaded (iCloud-offloaded) —
+        /// featureless images are skipped deliberately and not counted here.
         var unanalyzed: Int
     }
 
@@ -225,26 +249,32 @@ final class PhotoScanner {
         var screenshots: [LargeMediaItem] = []
         var sizes: [String: Int64] = [:]
         var done = 0
+        var notLoaded = 0
 
         DispatchQueue.concurrentPerform(iterations: assets.count) { index in
-            guard !cancel.isCancelled else { return }
-            let asset = assets[index]
-            let hash = Self.hash(for: asset)
-            var screenshot: LargeMediaItem?
-            if asset.mediaSubtypes.contains(.photoScreenshot) {
-                screenshot = LargeMediaItem(asset: asset, bytes: Self.estimatedBytes(of: asset))
-            }
-            lock.lock()
-            if let hash { hashes.append((index, hash)) }
-            if let screenshot {
-                screenshots.append(screenshot)
-                sizes[asset.localIdentifier] = screenshot.bytes
-            }
-            done += 1
-            let count = done
-            lock.unlock()
-            if count % 100 == 0 || count == assets.count {
-                onProgress(count)
+            // GCD workers don't drain autorelease pools while saturated;
+            // without this, thousands of decoded thumbnails pile up in RAM.
+            autoreleasepool {
+                guard !cancel.isCancelled else { return }
+                let asset = assets[index]
+                let (hash, imageLoaded) = Self.hash(for: asset)
+                var screenshot: LargeMediaItem?
+                if asset.mediaSubtypes.contains(.photoScreenshot) {
+                    screenshot = LargeMediaItem(asset: asset, bytes: Self.estimatedBytes(of: asset))
+                }
+                lock.lock()
+                if let hash { hashes.append((index, hash)) }
+                if !imageLoaded { notLoaded += 1 }
+                if let screenshot {
+                    screenshots.append(screenshot)
+                    sizes[asset.localIdentifier] = screenshot.bytes
+                }
+                done += 1
+                let count = done
+                lock.unlock()
+                if count % 100 == 0 || count == assets.count {
+                    onProgress(count)
+                }
             }
         }
 
@@ -254,11 +284,13 @@ final class PhotoScanner {
             hashes: hashes,
             screenshots: screenshots,
             sizes: sizes,
-            unanalyzed: assets.count - hashes.count
+            unanalyzed: notLoaded
         )
     }
 
-    nonisolated private static func hash(for asset: PHAsset) -> UInt64? {
+    /// `imageLoaded` distinguishes "no local pixels" (iCloud-offloaded) from
+    /// a deliberate featureless-image skip.
+    nonisolated private static func hash(for asset: PHAsset) -> (hash: UInt64?, imageLoaded: Bool) {
         let options = PHImageRequestOptions()
         options.isSynchronous = true
         options.deliveryMode = .fastFormat
@@ -266,6 +298,7 @@ final class PhotoScanner {
         options.isNetworkAccessAllowed = false
 
         var result: UInt64?
+        var loaded = false
         PHImageManager.default().requestImage(
             for: asset,
             targetSize: CGSize(width: 64, height: 64),
@@ -279,10 +312,11 @@ final class PhotoScanner {
             let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
 #endif
             if let cgImage {
+                loaded = true
                 result = PerceptualHash.dHash(cgImage)
             }
         }
-        return result
+        return (result, loaded)
     }
 
     nonisolated static func estimatedBytes(of asset: PHAsset) -> Int64 {
@@ -321,6 +355,12 @@ final class PhotoScanner {
             for index in indices {
                 let asset = assets[index]
                 let bytes = estimatedBytes(of: asset)
+                // Zero means "size unknown" (offloaded original) — that's no
+                // corroboration, so the honest label is "similar".
+                guard bytes > 0 else {
+                    leftoverForSimilar.append((hash, index))
+                    continue
+                }
                 let key = "\(asset.pixelWidth)x\(asset.pixelHeight)-\(bytes)"
                 byIdentity[key, default: []].append(index)
             }
