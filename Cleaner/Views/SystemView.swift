@@ -6,7 +6,7 @@ struct SystemView: View {
     @State private var processes: [ProcessSample] = []
     @State private var purging = false
     @State private var purgeMessage: String?
-    private let refresh = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+    @State private var sampling = false
 
     var body: some View {
         ScrollView {
@@ -18,10 +18,28 @@ struct SystemView: View {
             .padding()
         }
         .navigationTitle("Performance")
-        .onAppear { processes = SystemStats.topProcesses() }
-        .onReceive(refresh) { _ in
-            memory = SystemStats.memorySnapshot()
-            processes = SystemStats.topProcesses()
+        // .task cancels when the view disappears, so the sampling loop
+        // doesn't keep spawning `ps` behind other sections.
+        .task {
+            while !Task.isCancelled {
+                refreshStats()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    /// Memory stats are a microsecond-cheap mach call; the `ps` sample is
+    /// 50–300 ms, so it runs detached and never overlaps itself.
+    private func refreshStats() {
+        memory = SystemStats.memorySnapshot()
+        guard !sampling else { return }
+        sampling = true
+        Task.detached(priority: .utility) {
+            let samples = SystemStats.topProcesses()
+            await MainActor.run {
+                processes = samples
+                sampling = false
+            }
         }
     }
 
@@ -45,10 +63,10 @@ struct SystemView: View {
                 MetricText(value: "\(Format.bytes(memory.usedBytes)) used")
                 SegmentBar(
                     segments: [
-                        .init(label: "App memory", value: Double(memory.activeBytes), color: Theme.accent),
+                        .init(label: "App memory", value: Double(memory.appBytes), color: Theme.accent),
                         .init(label: "Wired", value: Double(memory.wiredBytes), color: .indigo),
                         .init(label: "Compressed", value: Double(memory.compressedBytes), color: .orange),
-                        .init(label: "Cached/inactive", value: Double(memory.inactiveBytes), color: .gray.opacity(0.5)),
+                        .init(label: "Cached files", value: Double(memory.cachedBytes), color: .gray.opacity(0.5)),
                     ],
                     total: Double(memory.totalBytes)
                 )
@@ -160,6 +178,7 @@ struct SystemView: View {
     }
 
     private func purgeMemory() {
+        guard !purging else { return }
         purging = true
         purgeMessage = nil
         let before = memory.freeBytes
@@ -168,9 +187,14 @@ struct SystemView: View {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             process.arguments = ["-e", script]
-            try? process.run()
-            process.waitUntilExit()
-            let success = process.terminationStatus == 0
+            var success = false
+            do {
+                try process.run()
+                process.waitUntilExit()
+                success = process.terminationStatus == 0
+            } catch {
+                success = false
+            }
             await MainActor.run {
                 memory = SystemStats.memorySnapshot()
                 let gained = memory.freeBytes > before ? memory.freeBytes - before : 0

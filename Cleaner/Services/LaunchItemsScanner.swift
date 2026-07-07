@@ -28,10 +28,10 @@ final class LaunchItemsScanner {
         lastError = nil
 
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let locations: [(url: URL, scope: String, removable: Bool)] = [
-            (home.appending(path: "Library/LaunchAgents"), "User login item", true),
-            (URL(fileURLWithPath: "/Library/LaunchAgents"), "All-users login item", false),
-            (URL(fileURLWithPath: "/Library/LaunchDaemons"), "System daemon", false),
+        let locations: [(url: URL, scope: String, removable: Bool, isDaemon: Bool)] = [
+            (home.appending(path: "Library/LaunchAgents"), "User login item", true, false),
+            (URL(fileURLWithPath: "/Library/LaunchAgents"), "All-users login item", false, false),
+            (URL(fileURLWithPath: "/Library/LaunchDaemons"), "System daemon", false, true),
         ]
 
         let found = await Task.detached(priority: .userInitiated) {
@@ -52,12 +52,17 @@ final class LaunchItemsScanner {
                         ?? child.deletingPathExtension().lastPathComponent
                     let program = plist["Program"] as? String
                         ?? (plist["ProgramArguments"] as? [String])?.first
+                    // Daemons live in the system domain, which `launchctl
+                    // list` (gui domain) never sees — probe them directly.
+                    let isLoaded = location.isDaemon
+                        ? Self.isSystemDaemonLoaded(label)
+                        : loadedLabels.contains(label)
                     results.append(LaunchItem(
                         url: child,
                         label: label,
                         program: program,
                         scope: location.scope,
-                        isLoaded: loadedLabels.contains(label),
+                        isLoaded: isLoaded,
                         isUserRemovable: location.removable
                     ))
                 }
@@ -76,13 +81,38 @@ final class LaunchItemsScanner {
     /// longer starts at login. The plist can be restored from the Trash.
     func disable(_ item: LaunchItem) async {
         guard item.isUserRemovable else { return }
-        _ = Self.runLaunchctl(["bootout", "gui/\(getuid())", item.url.path])
-        do {
-            try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+            _ = Self.runLaunchctl(["bootout", "gui/\(getuid())", item.url.path])
+            do {
+                try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+                return .success(())
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success:
             items.removeAll { $0.id == item.id }
-        } catch {
+        case .failure(let error):
             lastError = "Could not remove \(item.label): \(error.localizedDescription)"
         }
+    }
+
+    /// Exit status of `launchctl print system/<label>` tells whether a
+    /// daemon is loaded; readable without root on current macOS.
+    nonisolated private static func isSystemDaemonLoaded(_ label: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = ["print", "system/\(label)"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return false
+        }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
     }
 
     nonisolated private static func loadedLaunchdLabels() -> Set<String> {

@@ -22,9 +22,14 @@ struct LargeFilesView: View {
             case .scanning:
                 VStack(spacing: 14) {
                     ProgressView()
+                    Text("Scanning \(scanner.folderName ?? "folder")…")
+                        .font(.subheadline.weight(.medium))
                     Text(scanner.progressText)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                    Button("Cancel") { scanner.cancel() }
+                        .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .done:
@@ -59,6 +64,18 @@ struct LargeFilesView: View {
                 deleteSelected()
             }
         }
+        .alert("Some files couldn't be deleted", isPresented: errorBinding) {
+            Button("OK") { scanner.lastError = nil }
+        } message: {
+            Text(scanner.lastError ?? "")
+        }
+    }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(
+            get: { scanner.lastError != nil },
+            set: { if !$0 { scanner.lastError = nil } }
+        )
     }
 
     private var results: some View {
@@ -71,13 +88,19 @@ struct LargeFilesView: View {
                 )
             } else {
                 List {
-                    Section("\(scanner.largeFiles.count) files over 25 MB in \(scanner.folderName ?? "folder")") {
+                    Section {
                         ForEach(scanner.largeFiles) { file in
                             row(file)
                         }
+                    } header: {
+                        Text("\(scanner.largeFiles.count) files over 25 MB in \(scanner.folderName ?? "folder")")
+                    } footer: {
+                        Text("One scan powers both Duplicate Files and Large Files — scanning a new folder replaces results in both.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                .overlay(alignment: .bottom) {
+                .safeAreaInset(edge: .bottom) {
                     if !selected.isEmpty {
                         DeleteBar(
                             count: selected.count,

@@ -37,6 +37,13 @@ final class DiskMapScanner {
     var root: DiskNode?
     var filesSeen = 0
     var bytesSeen: Int64 = 0
+    var fullDiskAccess = true
+
+    private var cancelFlag: CancelFlag?
+
+    func cancel() {
+        cancelFlag?.cancel()
+    }
 
     func scan(folder: URL) async {
         guard phase != .scanning else { return }
@@ -44,17 +51,25 @@ final class DiskMapScanner {
         root = nil
         filesSeen = 0
         bytesSeen = 0
+        fullDiskAccess = FullDiskAccess.granted()
+        let cancel = CancelFlag()
+        cancelFlag = cancel
 
         let tree = await Task.detached(priority: .userInitiated) {
             let box = ProgressBox()
-            return Self.buildTree(at: folder, box: box) { files, bytes in
+            return Self.buildTree(at: folder, box: box, cancel: cancel) { files, bytes in
                 Task { @MainActor [weak self] in
-                    self?.filesSeen = files
-                    self?.bytesSeen = bytes
+                    guard let self, self.phase == .scanning else { return }
+                    self.filesSeen = max(self.filesSeen, files)
+                    self.bytesSeen = max(self.bytesSeen, bytes)
                 }
             }
         }.value
 
+        if cancel.isCancelled {
+            phase = .idle
+            return
+        }
         filesSeen = tree.fileCount
         bytesSeen = tree.node.size
         root = tree.node
@@ -73,17 +88,23 @@ final class DiskMapScanner {
     nonisolated private static func buildTree(
         at url: URL,
         box: ProgressBox,
+        cancel: CancelFlag,
         report: @escaping (Int, Int64) -> Void
     ) -> (node: DiskNode, fileCount: Int) {
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey,
             .totalFileAllocatedSizeKey, .fileSizeKey,
         ]
+        let node = DiskNode(url: url, name: url.lastPathComponent, size: 0, isDirectory: true)
+        if cancel.isCancelled { return (node, 0) }
         let entries = (try? FileManager.default.contentsOfDirectory(
             at: url, includingPropertiesForKeys: Array(keys), options: []
         )) ?? []
 
-        var nodes: [DiskNode] = []
+        var directories: [DiskNode] = []
+        // Files stay lightweight tuples until we know which survive the cut —
+        // materializing a class per file costs real memory on 500k-file scans.
+        var fileEntries: [(url: URL, size: Int64)] = []
         var total: Int64 = 0
         var fileCount = 0
 
@@ -91,46 +112,61 @@ final class DiskMapScanner {
             guard let values = try? entry.resourceValues(forKeys: keys),
                   values.isSymbolicLink != true else { continue }
             if values.isDirectory == true {
-                let subtree = buildTree(at: entry, box: box, report: report)
+                let subtree = buildTree(at: entry, box: box, cancel: cancel, report: report)
                 if values.isPackage == true {
                     // Apps and other bundles read as one item, not a folder.
                     subtree.node.children = []
                 }
                 total += subtree.node.size
                 fileCount += subtree.fileCount
-                nodes.append(subtree.node)
+                directories.append(subtree.node)
             } else {
                 let size = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
                 total += size
                 fileCount += 1
                 box.files += 1
                 box.bytes += size
-                if box.files % 5000 == 0 {
+                if box.files % 512 == 0 {
                     report(box.files, box.bytes)
                 }
-                nodes.append(DiskNode(
-                    url: entry, name: entry.lastPathComponent, size: size, isDirectory: false
-                ))
+                fileEntries.append((entry, size))
             }
         }
+
+        fileEntries.sort { $0.size > $1.size }
+        var nodes = directories
+        nodes.reserveCapacity(directories.count + min(fileEntries.count, childLimit) + 1)
+        for file in fileEntries.prefix(childLimit) {
+            nodes.append(DiskNode(
+                url: file.url, name: file.url.lastPathComponent,
+                size: file.size, isDirectory: false
+            ))
+        }
+        let droppedFiles = fileEntries.dropFirst(childLimit)
+        var aggregateSize = droppedFiles.reduce(Int64(0)) { $0 + $1.size }
+        var aggregateCount = droppedFiles.count
 
         nodes.sort { $0.size > $1.size }
         if nodes.count > childLimit {
             let tail = nodes[childLimit...]
-            let tailSize = tail.map(\.size).reduce(0, +)
+            aggregateSize += tail.map(\.size).reduce(0, +)
+            aggregateCount += tail.count
             nodes = Array(nodes[..<childLimit])
-            if tailSize > 0 {
-                nodes.append(DiskNode(
-                    url: url,
-                    name: "\(tail.count) smaller items",
-                    size: tailSize,
-                    isDirectory: false,
-                    isAggregate: true
-                ))
-            }
+        }
+        if aggregateSize > 0 {
+            nodes.append(DiskNode(
+                url: url,
+                name: "\(aggregateCount) smaller items",
+                size: aggregateSize,
+                isDirectory: false,
+                isAggregate: true
+            ))
+            // The treemap layout expects descending sizes; the aggregate can
+            // outweigh kept items, so restore the invariant.
+            nodes.sort { $0.size > $1.size }
         }
 
-        let node = DiskNode(url: url, name: url.lastPathComponent, size: total, isDirectory: true)
+        node.size = total
         node.children = nodes
         return (node, fileCount)
     }

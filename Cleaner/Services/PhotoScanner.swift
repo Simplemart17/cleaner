@@ -22,6 +22,20 @@ struct LargeMediaItem: Identifiable {
     var id: String { asset.localIdentifier }
 }
 
+/// Thread-safe cancellation flag shared with detached scan work.
+final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return flag
+    }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        flag = true
+    }
+}
+
 @MainActor
 @Observable
 final class PhotoScanner {
@@ -40,33 +54,53 @@ final class PhotoScanner {
     var similarGroups: [PhotoDuplicateGroup] = []
     var screenshots: [LargeMediaItem] = []
     var largeVideos: [LargeMediaItem] = []
+    /// Photos skipped because their originals aren't downloaded from iCloud.
+    var unanalyzedCount = 0
     var lastError: String?
+
+    /// Per-asset sizes computed once during the scan so views never hit the
+    /// Photos database from `body`.
+    private(set) var sizeByID: [String: Int64] = [:]
+
+    private var cancelFlag: CancelFlag?
 
     var reclaimableBytes: Int64 {
         exactGroups.map(\.reclaimableBytes).reduce(0, +)
             + similarGroups.map(\.reclaimableBytes).reduce(0, +)
     }
 
+    func bytes(for id: String) -> Int64 { sizeByID[id] ?? 0 }
+
     /// Hamming distance at or below which two dHashes count as "similar".
     private static let similarityThreshold = 6
     private static let largeVideoMinimumBytes: Int64 = 100_000_000
 
+    func cancel() {
+        cancelFlag?.cancel()
+    }
+
     func scan() async {
         guard phase != .scanning else { return }
+        phase = .scanning
+        progress = 0
+        progressText = "Requesting access…"
+
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
             phase = .denied
             return
         }
 
-        phase = .scanning
-        progress = 0
         progressText = "Fetching photo library…"
         exactGroups = []
         similarGroups = []
         screenshots = []
         largeVideos = []
+        sizeByID = [:]
+        unanalyzedCount = 0
         lastError = nil
+        let cancel = CancelFlag()
+        cancelFlag = cancel
 
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
@@ -81,40 +115,55 @@ final class PhotoScanner {
         videos.enumerateObjects { asset, _, _ in videoAssets.append(asset) }
 
         let total = imageAssets.count
-        var hashes: [(index: Int, hash: UInt64)] = []
-        var foundScreenshots: [LargeMediaItem] = []
+        let analysis = await Task.detached(priority: .userInitiated) {
+            Self.analyze(assets: imageAssets, cancel: cancel) { done in
+                Task { @MainActor [weak self] in
+                    guard let self, self.phase == .scanning else { return }
+                    self.progress = max(self.progress, total > 0 ? Double(done) / Double(total) : 1)
+                    self.progressText = "Analyzed \(min(done, total)) of \(total) photos"
+                }
+            }
+        }.value
 
-        for (index, asset) in imageAssets.enumerated() {
-            if asset.mediaSubtypes.contains(.photoScreenshot) {
-                foundScreenshots.append(
-                    LargeMediaItem(asset: asset, bytes: Self.estimatedBytes(of: asset))
-                )
-            }
-            let hash = await Task.detached(priority: .userInitiated) {
-                Self.hash(for: asset)
-            }.value
-            if let hash {
-                hashes.append((index, hash))
-            }
-            if index % 25 == 0 || index == total - 1 {
-                progress = total > 0 ? Double(index + 1) / Double(total) : 1
-                progressText = "Analyzed \(index + 1) of \(total) photos"
-                await Task.yield()
-            }
+        if cancel.isCancelled {
+            phase = .idle
+            progressText = ""
+            return
         }
 
-        progressText = "Grouping duplicates…"
-        let (exact, similar) = Self.group(hashes: hashes, assets: imageAssets)
-        exactGroups = exact
-        similarGroups = similar
+        progress = 1
+        progressText = "Grouping duplicates and checking videos…"
+        let grouped = await Task.detached(priority: .userInitiated) {
+            let groups = Self.group(hashes: analysis.hashes, assets: imageAssets)
+            let videoItems = videoAssets.map {
+                LargeMediaItem(asset: $0, bytes: Self.estimatedBytes(of: $0))
+            }
+            // Zero-byte videos are offloaded to iCloud; still worth surfacing
+            // when they're long enough to be large once downloaded.
+            let largeVideos = videoItems
+                .filter { $0.bytes >= Self.largeVideoMinimumBytes || ($0.bytes == 0 && $0.asset.duration >= 180) }
+                .sorted { $0.bytes > $1.bytes }
+            return (groups: groups, videos: largeVideos)
+        }.value
 
-        progressText = "Checking videos…"
-        largeVideos = videoAssets
-            .map { LargeMediaItem(asset: $0, bytes: Self.estimatedBytes(of: $0)) }
-            .filter { $0.bytes >= Self.largeVideoMinimumBytes }
-            .sorted { $0.bytes > $1.bytes }
+        if cancel.isCancelled {
+            phase = .idle
+            progressText = ""
+            return
+        }
 
-        screenshots = foundScreenshots
+        var sizes = analysis.sizes
+        for group in grouped.groups.exact + grouped.groups.similar {
+            for (id, bytes) in group.memberSizes { sizes[id] = bytes }
+        }
+        for video in grouped.videos { sizes[video.asset.localIdentifier] = video.bytes }
+
+        sizeByID = sizes
+        exactGroups = grouped.groups.exact.map(\.group)
+        similarGroups = grouped.groups.similar.map(\.group)
+        screenshots = analysis.screenshots
+        largeVideos = grouped.videos
+        unanalyzedCount = analysis.unanalyzed
         progressText = ""
         phase = .done
     }
@@ -142,7 +191,7 @@ final class PhotoScanner {
                 var group = group
                 group.assets.removeAll { removedIDs.contains($0.localIdentifier) }
                 guard group.assets.count > 1 else { return nil }
-                let sizes = group.assets.map(Self.estimatedBytes(of:))
+                let sizes = group.assets.map { bytes(for: $0.localIdentifier) }
                 group.totalBytes = sizes.reduce(0, +)
                 group.reclaimableBytes = group.totalBytes - (sizes.max() ?? 0)
                 return group
@@ -152,9 +201,62 @@ final class PhotoScanner {
         similarGroups = prune(similarGroups)
         screenshots.removeAll { removedIDs.contains($0.asset.localIdentifier) }
         largeVideos.removeAll { removedIDs.contains($0.asset.localIdentifier) }
+        for id in removedIDs { sizeByID.removeValue(forKey: id) }
     }
 
     // MARK: - Analysis helpers (run off the main actor)
+
+    private struct Analysis {
+        var hashes: [(index: Int, hash: UInt64)]
+        var screenshots: [LargeMediaItem]
+        var sizes: [String: Int64]
+        var unanalyzed: Int
+    }
+
+    /// Hashes every image concurrently across cores (GCD pool, not the Swift
+    /// cooperative pool, because the image requests block).
+    nonisolated private static func analyze(
+        assets: [PHAsset],
+        cancel: CancelFlag,
+        onProgress: @escaping @Sendable (Int) -> Void
+    ) -> Analysis {
+        let lock = NSLock()
+        var hashes: [(index: Int, hash: UInt64)] = []
+        var screenshots: [LargeMediaItem] = []
+        var sizes: [String: Int64] = [:]
+        var done = 0
+
+        DispatchQueue.concurrentPerform(iterations: assets.count) { index in
+            guard !cancel.isCancelled else { return }
+            let asset = assets[index]
+            let hash = Self.hash(for: asset)
+            var screenshot: LargeMediaItem?
+            if asset.mediaSubtypes.contains(.photoScreenshot) {
+                screenshot = LargeMediaItem(asset: asset, bytes: Self.estimatedBytes(of: asset))
+            }
+            lock.lock()
+            if let hash { hashes.append((index, hash)) }
+            if let screenshot {
+                screenshots.append(screenshot)
+                sizes[asset.localIdentifier] = screenshot.bytes
+            }
+            done += 1
+            let count = done
+            lock.unlock()
+            if count % 100 == 0 || count == assets.count {
+                onProgress(count)
+            }
+        }
+
+        hashes.sort { $0.index < $1.index }
+        screenshots.sort { $0.bytes > $1.bytes }
+        return Analysis(
+            hashes: hashes,
+            screenshots: screenshots,
+            sizes: sizes,
+            unanalyzed: assets.count - hashes.count
+        )
+    }
 
     nonisolated private static func hash(for asset: PHAsset) -> UInt64? {
         let options = PHImageRequestOptions()
@@ -189,58 +291,85 @@ final class PhotoScanner {
             .max() ?? 0
     }
 
+    struct SizedGroup {
+        var group: PhotoDuplicateGroup
+        var memberSizes: [(String, Int64)]
+    }
+
     nonisolated private static func group(
         hashes: [(index: Int, hash: UInt64)],
         assets: [PHAsset]
-    ) -> (exact: [PhotoDuplicateGroup], similar: [PhotoDuplicateGroup]) {
-        // Exact: identical 64-bit dHash.
+    ) -> (exact: [SizedGroup], similar: [SizedGroup]) {
         var byHash: [UInt64: [Int]] = [:]
         for entry in hashes {
             byHash[entry.hash, default: []].append(entry.index)
         }
 
-        var exactIndices = Set<Int>()
-        var exact: [PhotoDuplicateGroup] = []
-        for (_, indices) in byHash where indices.count > 1 {
-            exactIndices.formUnion(indices)
-            exact.append(makeGroup(indices: indices, assets: assets, isExact: true))
+        // Exact: identical dHash corroborated by identical pixel dimensions
+        // and identical original file size. Hash-equal assets that fail
+        // corroboration fall through to "similar", the honest label.
+        var exact: [SizedGroup] = []
+        var leftoverForSimilar: [(hash: UInt64, index: Int)] = []
+        // Sorted iteration keeps grouping deterministic across rescans.
+        for hash in byHash.keys.sorted() {
+            let indices = byHash[hash]!
+            guard indices.count > 1 else {
+                leftoverForSimilar.append((hash, indices[0]))
+                continue
+            }
+            var byIdentity: [String: [Int]] = [:]
+            for index in indices {
+                let asset = assets[index]
+                let bytes = estimatedBytes(of: asset)
+                let key = "\(asset.pixelWidth)x\(asset.pixelHeight)-\(bytes)"
+                byIdentity[key, default: []].append(index)
+            }
+            for key in byIdentity.keys.sorted() {
+                let members = byIdentity[key]!
+                if members.count > 1 {
+                    exact.append(makeGroup(indices: members, assets: assets, isExact: true))
+                } else {
+                    leftoverForSimilar.append((hash, members[0]))
+                }
+            }
         }
 
-        // Similar: greedy clustering of the remaining unique hashes by
-        // Hamming distance to each cluster's representative hash.
+        // Similar: greedy clustering by Hamming distance to representatives.
         var representatives: [(hash: UInt64, members: [Int])] = []
-        for (hash, indices) in byHash {
-            guard indices.count == 1, let index = indices.first,
-                  !exactIndices.contains(index) else { continue }
+        for entry in leftoverForSimilar {
             if let match = representatives.firstIndex(where: {
-                PerceptualHash.hammingDistance($0.hash, hash) <= similarityThreshold
+                PerceptualHash.hammingDistance($0.hash, entry.hash) <= similarityThreshold
             }) {
-                representatives[match].members.append(index)
+                representatives[match].members.append(entry.index)
             } else {
-                representatives.append((hash, [index]))
+                representatives.append((entry.hash, [entry.index]))
             }
         }
         let similar = representatives
             .filter { $0.members.count > 1 }
             .map { makeGroup(indices: $0.members, assets: assets, isExact: false) }
 
-        let sortBySize: (PhotoDuplicateGroup, PhotoDuplicateGroup) -> Bool = {
-            $0.reclaimableBytes > $1.reclaimableBytes
+        let bySize: (SizedGroup, SizedGroup) -> Bool = {
+            $0.group.reclaimableBytes > $1.group.reclaimableBytes
         }
-        return (exact.sorted(by: sortBySize), similar.sorted(by: sortBySize))
+        return (exact.sorted(by: bySize), similar.sorted(by: bySize))
     }
 
     nonisolated private static func makeGroup(
         indices: [Int], assets: [PHAsset], isExact: Bool
-    ) -> PhotoDuplicateGroup {
+    ) -> SizedGroup {
         let members = indices.map { assets[$0] }
-        let sizes = members.map(estimatedBytes(of:))
+        let memberSizes = members.map { ($0.localIdentifier, estimatedBytes(of: $0)) }
+        let sizes = memberSizes.map(\.1)
         let total = sizes.reduce(0, +)
-        return PhotoDuplicateGroup(
-            assets: members,
-            isExact: isExact,
-            totalBytes: total,
-            reclaimableBytes: total - (sizes.max() ?? 0)
+        return SizedGroup(
+            group: PhotoDuplicateGroup(
+                assets: members,
+                isExact: isExact,
+                totalBytes: total,
+                reclaimableBytes: total - (sizes.max() ?? 0)
+            ),
+            memberSizes: memberSizes
         )
     }
 }

@@ -47,6 +47,12 @@ final class SystemDataScanner {
     var lastFreedBytes: Int64 = 0
     var lastError: String?
     var lastActionMessage: String?
+    /// Whether a Time Machine backup destination is configured — changes how
+    /// honestly we can frame snapshot deletion.
+    var hasBackupDestination = false
+    var fullDiskAccess = true
+    /// Serializes destructive operations so buttons can't re-fire mid-run.
+    private var busy = false
 
     var cleanableBytes: Int64 {
         entries.filter(\.cleanable).map(\.bytes).reduce(0, +)
@@ -68,11 +74,14 @@ final class SystemDataScanner {
         scanning = true
         lastError = nil
         lastActionMessage = nil
+        fullDiskAccess = FullDiskAccess.granted()
         progressText = "Listing local Time Machine snapshots…"
 
-        snapshots = await Task.detached(priority: .userInitiated) {
-            Self.listSnapshots()
+        let snapshotInfo = await Task.detached(priority: .userInitiated) {
+            (snapshots: Self.listSnapshots(), hasDestination: Self.hasBackupDestination())
         }.value
+        snapshots = snapshotInfo.snapshots
+        hasBackupDestination = snapshotInfo.hasDestination
 
         progressText = "Measuring container caches — this can take a minute…"
         let found = await Task.detached(priority: .userInitiated) {
@@ -86,6 +95,9 @@ final class SystemDataScanner {
 
     @discardableResult
     func clean(_ selection: [SystemDataEntry]) async -> Int64 {
+        guard !busy else { return 0 }
+        busy = true
+        defer { busy = false }
         var freed: Int64 = 0
         var failures: [String] = []
         for entry in selection where entry.cleanable {
@@ -106,13 +118,27 @@ final class SystemDataScanner {
         return freed
     }
 
-    /// Asks macOS to thin local snapshots aggressively (admin password
-    /// prompt). Keeps the most recent restore points; Time Machine recreates
-    /// snapshots on its own schedule.
+    /// How many of the newest snapshots "Thin" keeps.
+    static let thinKeepCount = 3
+
+    /// Deletes all but the newest few snapshots (admin password prompt).
+    /// Explicit keep-N is the only implementation that can honestly match a
+    /// "keep recent" label — tmutil's own thinning is opaque.
     func thinSnapshots() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
         lastActionMessage = nil
+        let victims = snapshots.dropLast(Self.thinKeepCount).map(\.dateToken)
+        guard !victims.isEmpty else {
+            lastActionMessage = "Nothing to thin — \(snapshots.count) snapshots is already minimal."
+            return
+        }
+        let command = victims
+            .map { "tmutil deletelocalsnapshots \($0)" }
+            .joined(separator: "; ")
         let ok = await Task.detached(priority: .userInitiated) {
-            Self.runAsAdmin("tmutil thinlocalsnapshots / 9999999999999 4")
+            Self.runAsAdmin(command)
         }.value
         await refreshSnapshots()
         lastActionMessage = ok
@@ -122,6 +148,9 @@ final class SystemDataScanner {
 
     /// Deletes every local Time Machine snapshot (admin password prompt).
     func deleteAllSnapshots() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
         lastActionMessage = nil
         let tokens = snapshots.map(\.dateToken)
         guard !tokens.isEmpty else { return }
@@ -140,6 +169,9 @@ final class SystemDataScanner {
     /// Erases the unified logging store (admin password prompt) — often
     /// several GB under /private/var/db/diagnostics.
     func eraseUnifiedLogs() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
         lastActionMessage = nil
         let ok = await Task.detached(priority: .userInitiated) {
             Self.runAsAdmin("log erase --all")
@@ -178,12 +210,17 @@ final class SystemDataScanner {
             ))
         }
 
+        // Whole containers listed under "VM & container disk images" below —
+        // measuring their caches too would double-count them.
+        let wholeContainerNames: Set<String> = ["com.docker.docker", "com.utmapp.UTM"]
+
         // Sandboxed apps keep caches inside their containers, invisible in
         // ~/Library/Caches. This is a large slice of "System Data".
         let containers = home.appending(path: "Library/Containers")
         for container in (try? fm.contentsOfDirectory(
             at: containers, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
         )) ?? [] {
+            guard !wholeContainerNames.contains(container.lastPathComponent) else { continue }
             let caches = container.appending(path: "Data/Library/Caches")
             let size = CacheScanner.directorySize(caches)
             guard size >= minBytes else { continue }
@@ -237,13 +274,13 @@ final class SystemDataScanner {
             let url = URL(fileURLWithPath: String(cString: buffer))
             add(url, name: "User cache (var/folders)", category: "Temporary files",
                 contentsOnly: true,
-                note: "Quit apps first — files in use are recreated")
+                note: "Best effort — quit apps first; apps recreate what they need")
         }
         if confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) > 0 {
             let url = URL(fileURLWithPath: String(cString: buffer))
             add(url, name: "User temp (var/folders)", category: "Temporary files",
                 contentsOnly: true,
-                note: "Quit apps first — files in use are recreated")
+                note: "Best effort — quit apps first; apps recreate what they need")
         }
 
         // Developer junk that Settings counts as System Data.
@@ -292,30 +329,33 @@ final class SystemDataScanner {
 
     nonisolated private static func remove(entry: SystemDataEntry) -> Bool {
         let fm = FileManager.default
-        do {
-            if entry.clearContentsOnly {
-                let children = (try? fm.contentsOfDirectory(
-                    at: entry.url, includingPropertiesForKeys: nil
-                )) ?? []
-                for child in children {
-                    // Best effort: locked or in-use files are skipped.
-                    try? fm.removeItem(at: child)
-                }
-                return true
-            } else {
-                do {
-                    try fm.trashItem(at: entry.url, resultingItemURL: nil)
-                } catch {
-                    try fm.removeItem(at: entry.url)
-                }
-                return true
+        if entry.clearContentsOnly {
+            // Best effort: some files are locked or in use. Report success
+            // only when everything went, so partial cleans stay visible.
+            let children = (try? fm.contentsOfDirectory(
+                at: entry.url, includingPropertiesForKeys: nil
+            )) ?? []
+            var failed = 0
+            for child in children {
+                do { try fm.removeItem(at: child) } catch { failed += 1 }
             }
-        } catch {
-            return false
+            return failed == 0
+        } else {
+            do {
+                try fm.trashItem(at: entry.url, resultingItemURL: nil)
+                return true
+            } catch {
+                return (try? fm.removeItem(at: entry.url)) != nil
+            }
         }
     }
 
     // MARK: - Snapshots & privileged commands
+
+    nonisolated private static func hasBackupDestination() -> Bool {
+        guard let output = run("/usr/bin/tmutil", ["destinationinfo"]) else { return false }
+        return !output.contains("No destinations configured")
+    }
 
     nonisolated private static func listSnapshots() -> [LocalSnapshot] {
         guard let output = run("/usr/bin/tmutil", ["listlocalsnapshots", "/"]) else { return [] }

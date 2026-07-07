@@ -24,7 +24,15 @@ struct PhotosView: View {
                     icon: "lock.shield",
                     title: "Photos access needed",
                     message: "Allow photo access in Settings → Privacy & Security → Photos, then scan again."
-                )
+                ) {
+                    HStack(spacing: 12) {
+                        Button("Open Settings") { openPrivacySettings() }
+                            .buttonStyle(.borderedProminent)
+                        Button("Try Again") {
+                            Task { await scanner.scan() }
+                        }
+                    }
+                }
             case .scanning:
                 VStack(spacing: 14) {
                     ProgressView(value: scanner.progress)
@@ -33,6 +41,8 @@ struct PhotosView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .contentTransition(.numericText())
+                    Button("Cancel") { scanner.cancel() }
+                        .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .done:
@@ -55,12 +65,44 @@ struct PhotosView: View {
             isPresented: $confirmingDelete,
             titleVisibility: .visible
         ) {
-            Button("Delete — free \(Format.bytes(selectedBytes))", role: .destructive) {
+            Button(
+                selectedBytes > 0 ? "Delete — free \(Format.bytes(selectedBytes))" : "Delete",
+                role: .destructive
+            ) {
                 deleteSelected()
             }
         } message: {
             Text("They move to Recently Deleted in Photos, where they can be recovered for about 30 days.")
         }
+        .alert("Couldn't delete photos", isPresented: errorBinding) {
+            Button("OK") { scanner.lastError = nil }
+        } message: {
+            Text(scanner.lastError ?? "")
+        }
+    }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(
+            get: { scanner.lastError != nil },
+            set: { if !$0 { scanner.lastError = nil } }
+        )
+    }
+
+    private func openPrivacySettings() {
+#if os(macOS)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
+            NSWorkspace.shared.open(url)
+        }
+#else
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+#endif
+    }
+
+    /// A zero size means the original lives in iCloud, not that it's empty.
+    private func sizeLabel(_ bytes: Int64) -> String {
+        bytes > 0 ? Format.bytes(bytes) : "in iCloud"
     }
 
     private var hasResults: Bool {
@@ -74,11 +116,21 @@ struct PhotosView: View {
                 EmptyState(
                     icon: "checkmark.seal",
                     title: "Your library is tidy",
-                    message: "No duplicates, screenshots, or oversized videos found."
+                    message: scanner.unanalyzedCount > 0
+                        ? "No duplicates, screenshots, or oversized videos found. \(scanner.unanalyzedCount) photos couldn't be analyzed because their originals aren't downloaded from iCloud."
+                        : "No duplicates, screenshots, or oversized videos found."
                 )
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        if scanner.unanalyzedCount > 0 {
+                            Label(
+                                "\(scanner.unanalyzedCount) photos couldn't be analyzed (originals not downloaded from iCloud).",
+                                systemImage: "icloud.and.arrow.down"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
                         if !scanner.exactGroups.isEmpty {
                             groupSection(
                                 title: "Exact duplicates",
@@ -107,9 +159,8 @@ struct PhotosView: View {
                         }
                     }
                     .padding()
-                    .padding(.bottom, 80)
                 }
-                .overlay(alignment: .bottom) {
+                .safeAreaInset(edge: .bottom) {
                     if !selected.isEmpty {
                         DeleteBar(
                             count: selected.count,
@@ -141,11 +192,11 @@ struct PhotosView: View {
             ForEach(groups) { group in
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("\(group.assets.count) photos • \(Format.bytes(group.totalBytes))")
+                        Text("\(group.assets.count) photos • \(sizeLabel(group.totalBytes))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
+                            LazyHStack(spacing: 10) {
                                 ForEach(group.assets, id: \.localIdentifier) { asset in
                                     thumbnail(asset, keepBadge: asset.localIdentifier == bestAsset(in: group))
                                 }
@@ -162,23 +213,24 @@ struct PhotosView: View {
             let total = items.map(\.bytes).reduce(0, +)
             sectionHeader(
                 title: title,
-                subtitle: "\(items.count) items • \(Format.bytes(total))",
+                subtitle: total > 0 ? "\(items.count) items • \(Format.bytes(total))" : "\(items.count) items",
                 trailing: "Select all"
             ) {
                 for item in items { selected.insert(item.asset.localIdentifier) }
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(items) { item in
                         VStack(spacing: 4) {
                             thumbnail(item.asset, keepBadge: false)
-                            Text(Format.bytes(item.bytes))
+                            Text(sizeLabel(item.bytes))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
+            .frame(height: 116)
         }
     }
 
@@ -233,10 +285,14 @@ struct PhotosView: View {
             }
     }
 
-    /// The asset worth keeping: highest resolution wins.
+    /// The asset worth keeping: largest on disk, ties broken by resolution —
+    /// matches how reclaimable space is computed.
     private func bestAsset(in group: PhotoDuplicateGroup) -> String {
         group.assets.max { a, b in
-            a.pixelWidth * a.pixelHeight < b.pixelWidth * b.pixelHeight
+            let bytesA = scanner.bytes(for: a.localIdentifier)
+            let bytesB = scanner.bytes(for: b.localIdentifier)
+            if bytesA != bytesB { return bytesA < bytesB }
+            return a.pixelWidth * a.pixelHeight < b.pixelWidth * b.pixelHeight
         }?.localIdentifier ?? ""
     }
 
@@ -255,8 +311,9 @@ struct PhotosView: View {
         return assets
     }
 
+    /// Dictionary lookups only — no Photos-database I/O in `body`.
     private var selectedBytes: Int64 {
-        selectedAssets.map(PhotoScanner.estimatedBytes(of:)).reduce(0, +)
+        selected.reduce(0) { $0 + scanner.bytes(for: $1) }
     }
 
     private func deleteSelected() {

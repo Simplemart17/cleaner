@@ -81,8 +81,25 @@ struct StorageMapView: View {
     @State private var path: [DiskNode] = []
     @State private var selectedNode: DiskNode?
     @State private var nodeToTrash: DiskNode?
+    @State private var trashError: String?
     /// Bumped after deletions so the map relays out mutated nodes.
     @State private var version = 0
+
+    /// Folders whose loss would break the account — never deletable here.
+    private static let protectedPaths: Set<String> = {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            home.path,
+            home.appending(path: "Library").path,
+            home.appending(path: "Library/Application Support").path,
+            home.appending(path: "Desktop").path,
+            home.appending(path: "Documents").path,
+        ]
+    }()
+
+    private func isProtected(_ node: DiskNode) -> Bool {
+        Self.protectedPaths.contains(node.url.path)
+    }
 
     var body: some View {
         Group {
@@ -114,6 +131,8 @@ struct StorageMapView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .contentTransition(.numericText())
+                    Button("Cancel") { scanner.cancel() }
+                        .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .done:
@@ -161,6 +180,20 @@ struct StorageMapView: View {
                 if let node = nodeToTrash { trash(node) }
                 nodeToTrash = nil
             }
+        } message: {
+            if let node = nodeToTrash {
+                Text(node.isDirectory
+                    ? "\(node.url.path)\nEverything inside this folder moves to the Trash."
+                    : node.url.path)
+            }
+        }
+        .alert("Couldn't move to the Trash", isPresented: Binding(
+            get: { trashError != nil },
+            set: { if !$0 { trashError = nil } }
+        )) {
+            Button("OK") { trashError = nil }
+        } message: {
+            Text(trashError ?? "")
         }
     }
 
@@ -169,6 +202,11 @@ struct StorageMapView: View {
     private func map(root: DiskNode) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             breadcrumbBar(root: root)
+            if !scanner.fullDiskAccess {
+                FullDiskAccessBanner()
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+            }
             Divider()
             GeometryReader { proxy in
                 let nodes = displayedNodes
@@ -272,8 +310,10 @@ struct StorageMapView: View {
                     Button("Reveal in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([node.url])
                     }
-                    Button("Move to Trash", role: .destructive) {
-                        nodeToTrash = node
+                    if !isProtected(node) {
+                        Button("Move to Trash", role: .destructive) {
+                            nodeToTrash = node
+                        }
                     }
                 }
             }
@@ -298,8 +338,10 @@ struct StorageMapView: View {
             Button("Reveal in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([node.url])
             }
-            Button("Move to Trash", role: .destructive) {
-                nodeToTrash = node
+            if !isProtected(node) {
+                Button("Move to Trash", role: .destructive) {
+                    nodeToTrash = node
+                }
             }
         }
         .padding(10)
@@ -323,9 +365,14 @@ struct StorageMapView: View {
     }
 
     private func trash(_ node: DiskNode) {
+        guard !isProtected(node) else {
+            trashError = "\(node.name) is a system-critical folder — Cleaner won't delete it. Zoom in and remove specific items instead."
+            return
+        }
         do {
             try FileManager.default.trashItem(at: node.url, resultingItemURL: nil)
         } catch {
+            trashError = "\(node.name): \(error.localizedDescription)"
             return
         }
         CleanupLedger.shared.record(freed: node.size)

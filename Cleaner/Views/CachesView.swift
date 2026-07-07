@@ -22,8 +22,14 @@ struct CachesView: View {
                     title: "Find reclaimable junk",
                     message: "Cleaner measures app caches, logs, Xcode build products, old device backups, and the Trash. Caches are rebuilt by apps automatically — quit heavy apps before cleaning."
                 ) {
-                    ScanButton(title: "Scan for Junk", systemImage: "sparkle.magnifyingglass") {
-                        Task { await scanner.scan() }
+                    VStack(spacing: 12) {
+                        ScanButton(title: "Scan for Junk", systemImage: "sparkle.magnifyingglass") {
+                            Task { await scanner.scan() }
+                        }
+                        if !scanner.fullDiskAccess {
+                            FullDiskAccessBanner()
+                                .frame(maxWidth: 520)
+                        }
                     }
                 }
             } else {
@@ -79,12 +85,18 @@ struct CachesView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if scanner.cleaning {
+                        ProgressView().controlSize(.small)
+                    }
                     Button("Select all") {
                         selected = Set(scanner.entries.map(\.id))
                     }
                     .font(.subheadline)
                 }
                 .padding(.vertical, 4)
+                if !scanner.fullDiskAccess {
+                    FullDiskAccessBanner()
+                }
             }
             ForEach(categoryOrder, id: \.self) { category in
                 if let entries = grouped[category] {
@@ -96,7 +108,7 @@ struct CachesView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom) {
             if !selected.isEmpty {
                 DeleteBar(
                     count: selected.count,

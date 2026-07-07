@@ -20,6 +20,11 @@ enum PerceptualHash {
         context.interpolationQuality = .medium
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
 
+        // Featureless images (solid walls, blank screenshots) all produce the
+        // same hash and would be falsely grouped as duplicates — skip them.
+        guard let minPixel = pixels.min(), let maxPixel = pixels.max(),
+              maxPixel - minPixel >= 10 else { return nil }
+
         var hash: UInt64 = 0
         for y in 0..<height {
             for x in 0..<(width - 1) {

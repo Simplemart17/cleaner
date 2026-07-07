@@ -19,8 +19,11 @@ struct CacheEntry: Identifiable {
 final class CacheScanner {
     var entries: [CacheEntry] = []
     var scanning = false
+    var cleaning = false
     var lastFreedBytes: Int64 = 0
     var lastError: String?
+    /// False when TCC blocks reading Trash/backups — needs Full Disk Access.
+    var fullDiskAccess = true
 
     var totalBytes: Int64 { entries.map(\.bytes).reduce(0, +) }
 
@@ -28,6 +31,7 @@ final class CacheScanner {
         guard !scanning else { return }
         scanning = true
         lastError = nil
+        fullDiskAccess = FullDiskAccess.granted()
 
         let home = FileManager.default.homeDirectoryForCurrentUser
 
@@ -86,32 +90,54 @@ final class CacheScanner {
 
     @discardableResult
     func clean(_ selection: [CacheEntry]) async -> Int64 {
+        guard !cleaning else { return 0 }
+        cleaning = true
+        defer { cleaning = false }
+
         var freed: Int64 = 0
         var failures: [String] = []
-        for entry in selection {
-            do {
-                if entry.permanentDelete {
-                    // Emptying the Trash: remove its contents, keep the folder.
-                    let children = (try? FileManager.default.contentsOfDirectory(
-                        at: entry.url, includingPropertiesForKeys: nil
-                    )) ?? []
-                    for child in children {
-                        try FileManager.default.removeItem(at: child)
-                    }
-                } else {
-                    try FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
-                }
+        // Empty the Trash first: otherwise entries trashed earlier in this
+        // same batch would be permanently destroyed moments later.
+        let ordered = selection.sorted { $0.permanentDelete && !$1.permanentDelete }
+        for entry in ordered {
+            let ok = await Task.detached(priority: .userInitiated) {
+                Self.remove(entry: entry)
+            }.value
+            if ok {
                 freed += entry.bytes
                 entries.removeAll { $0.id == entry.id }
-            } catch {
+            } else {
                 failures.append(entry.name)
             }
         }
         if !failures.isEmpty {
-            lastError = "Could not remove: \(failures.joined(separator: ", "))"
+            lastError = "Could not fully remove: \(failures.joined(separator: ", "))"
         }
         lastFreedBytes += freed
         return freed
+    }
+
+    nonisolated private static func remove(entry: CacheEntry) -> Bool {
+        let fm = FileManager.default
+        if entry.permanentDelete {
+            // Emptying the Trash: remove its contents, keep the folder.
+            // Best effort — one locked item shouldn't abort the rest.
+            let children = (try? fm.contentsOfDirectory(
+                at: entry.url, includingPropertiesForKeys: nil
+            )) ?? []
+            var failed = 0
+            for child in children {
+                do { try fm.removeItem(at: child) } catch { failed += 1 }
+            }
+            return failed == 0
+        } else {
+            do {
+                try fm.trashItem(at: entry.url, resultingItemURL: nil)
+                return true
+            } catch {
+                return false
+            }
+        }
     }
 
     nonisolated static func directorySize(_ url: URL) -> Int64 {

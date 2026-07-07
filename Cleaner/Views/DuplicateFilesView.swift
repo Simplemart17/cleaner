@@ -23,9 +23,14 @@ struct DuplicateFilesView: View {
             case .scanning:
                 VStack(spacing: 14) {
                     ProgressView()
+                    Text("Scanning \(scanner.folderName ?? "folder")…")
+                        .font(.subheadline.weight(.medium))
                     Text(scanner.progressText)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                    Button("Cancel") { scanner.cancel() }
+                        .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .done:
@@ -56,11 +61,11 @@ struct DuplicateFilesView: View {
             isPresented: $confirmingDelete,
             titleVisibility: .visible
         ) {
-            Button("Move to Trash — free \(Format.bytes(selectedBytes))", role: .destructive) {
+            Button("Move to Trash — up to \(Format.bytes(selectedBytes))", role: .destructive) {
                 deleteSelected()
             }
         } message: {
-            Text("Files are moved to the Trash when possible. One copy of each duplicate always stays.")
+            Text("Files move to the Trash. One copy of each duplicate always stays — the selection won't let you take the last one.")
         }
         .alert("Some files couldn't be deleted", isPresented: errorBinding) {
             Button("OK") { scanner.lastError = nil }
@@ -91,9 +96,12 @@ struct DuplicateFilesView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(scanner.duplicateGroups.count) duplicate groups in \(scanner.folderName ?? "folder")")
                                     .font(.headline)
-                                Text("\(Format.bytes(scanner.wastedBytes)) wasted by extra copies • \(scanner.filesSeen) files checked")
+                                Text("Up to \(Format.bytes(scanner.wastedBytes)) reclaimable by removing extra copies • \(scanner.filesSeen) files checked")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                Text("One scan powers both Duplicate Files and Large Files — scanning a new folder replaces results in both.")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
                             }
                             Spacer()
                             Button("Select extra copies") {
@@ -106,12 +114,12 @@ struct DuplicateFilesView: View {
                     ForEach(scanner.duplicateGroups) { group in
                         Section("\(group.files.count) copies • \(Format.bytes(group.fileSize)) each") {
                             ForEach(group.files) { file in
-                                fileRow(file, isOriginal: file.id == group.files.first?.id)
+                                fileRow(file, in: group, isOriginal: file.id == group.files.first?.id)
                             }
                         }
                     }
                 }
-                .overlay(alignment: .bottom) {
+                .safeAreaInset(edge: .bottom) {
                     if !selected.isEmpty {
                         DeleteBar(
                             count: selected.count,
@@ -127,7 +135,7 @@ struct DuplicateFilesView: View {
         }
     }
 
-    private func fileRow(_ file: ScannedFile, isOriginal: Bool) -> some View {
+    private func fileRow(_ file: ScannedFile, in group: DuplicateFileGroup, isOriginal: Bool) -> some View {
         let isSelected = selected.contains(file.url)
         return HStack(spacing: 10) {
             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -160,7 +168,9 @@ struct DuplicateFilesView: View {
         .onTapGesture {
             if isSelected {
                 selected.remove(file.url)
-            } else {
+            } else if group.files.contains(where: { $0.url != file.url && !selected.contains($0.url) }) {
+                // At least one member of the group stays unselected —
+                // enforces the "one copy always stays" promise.
                 selected.insert(file.url)
             }
         }
@@ -184,7 +194,16 @@ struct DuplicateFilesView: View {
     }
 
     private func deleteSelected() {
-        let files = selectedFiles
+        // Belt and braces against stale selections: if a whole group is
+        // somehow selected, keep its oldest copy.
+        var toDelete = Set(selectedFiles.map(\.url))
+        for group in scanner.duplicateGroups
+        where group.files.allSatisfy({ toDelete.contains($0.url) }) {
+            if let keeper = group.files.first {
+                toDelete.remove(keeper.url)
+            }
+        }
+        let files = scanner.duplicateGroups.flatMap(\.files).filter { toDelete.contains($0.url) }
         Task {
             let freed = await scanner.delete(files: files)
             CleanupLedger.shared.record(freed: freed)

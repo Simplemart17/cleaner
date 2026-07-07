@@ -6,6 +6,7 @@ struct SystemDataView: View {
     @State private var selected = Set<URL>()
     @State private var confirmingClean = false
     @State private var confirmingSnapshotDelete = false
+    @State private var confirmingSnapshotThin = false
     @State private var confirmingLogErase = false
     @State private var workingOnSnapshots = false
 
@@ -68,7 +69,24 @@ struct SystemDataView: View {
                 }
             }
         } message: {
-            Text("Local snapshots are on-disk Time Machine restore points. Deleting them frees space now; Time Machine keeps protecting you through its normal backups.")
+            Text(scanner.hasBackupDestination
+                ? "Local snapshots are on-disk Time Machine restore points. Deleting them frees space now; your backups on the Time Machine disk are unaffected."
+                : "No Time Machine backup destination is configured — these snapshots are your only restore points. Deleting them removes your ability to roll back recent file changes.")
+        }
+        .confirmationDialog(
+            "Thin snapshots?",
+            isPresented: $confirmingSnapshotThin,
+            titleVisibility: .visible
+        ) {
+            Button("Keep newest \(SystemDataScanner.thinKeepCount), delete the rest", role: .destructive) {
+                workingOnSnapshots = true
+                Task {
+                    await scanner.thinSnapshots()
+                    workingOnSnapshots = false
+                }
+            }
+        } message: {
+            Text("Removes all but the \(SystemDataScanner.thinKeepCount) newest snapshots. Older restore points are gone permanently.")
         }
         .confirmationDialog(
             "Erase all system logs?",
@@ -110,7 +128,7 @@ struct SystemDataView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom) {
             if !selected.isEmpty {
                 DeleteBar(
                     count: selected.count,
@@ -148,6 +166,9 @@ struct SystemDataView: View {
             Text("The rest of Apple's \"System Data\" number is macOS itself, swap, and space already marked purgeable — the system reclaims those on its own.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
+            if !scanner.fullDiskAccess {
+                FullDiskAccessBanner()
+            }
         }
     }
 
@@ -175,12 +196,8 @@ struct SystemDataView: View {
                         if workingOnSnapshots {
                             ProgressView().controlSize(.small)
                         } else {
-                            Button("Thin (keep recent)") {
-                                workingOnSnapshots = true
-                                Task {
-                                    await scanner.thinSnapshots()
-                                    workingOnSnapshots = false
-                                }
+                            Button("Thin (keep newest \(SystemDataScanner.thinKeepCount))") {
+                                confirmingSnapshotThin = true
                             }
                             Button("Delete All", role: .destructive) {
                                 confirmingSnapshotDelete = true

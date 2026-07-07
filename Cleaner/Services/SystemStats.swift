@@ -13,10 +13,18 @@ struct MemorySnapshot {
     var inactiveBytes: UInt64 = 0
     var wiredBytes: UInt64 = 0
     var compressedBytes: UInt64 = 0
+    var internalBytes: UInt64 = 0
+    var purgeableBytes: UInt64 = 0
+    var externalBytes: UInt64 = 0
     var swapUsedBytes: UInt64 = 0
     var swapTotalBytes: UInt64 = 0
 
-    var usedBytes: UInt64 { activeBytes + wiredBytes + compressedBytes }
+    /// Anonymous memory apps are actually holding — what Activity Monitor
+    /// calls "App Memory". (`active` would overcount by including file cache.)
+    var appBytes: UInt64 { internalBytes > purgeableBytes ? internalBytes - purgeableBytes : 0 }
+    /// File-backed pages the system can drop instantly.
+    var cachedBytes: UInt64 { externalBytes + purgeableBytes }
+    var usedBytes: UInt64 { appBytes + wiredBytes + compressedBytes }
     var fractionUsed: Double {
         totalBytes > 0 ? Double(usedBytes) / Double(totalBytes) : 0
     }
@@ -92,6 +100,9 @@ enum SystemStats {
             snapshot.inactiveBytes = UInt64(stats.inactive_count) * page
             snapshot.wiredBytes = UInt64(stats.wire_count) * page
             snapshot.compressedBytes = UInt64(stats.compressor_page_count) * page
+            snapshot.internalBytes = UInt64(stats.internal_page_count) * page
+            snapshot.purgeableBytes = UInt64(stats.purgeable_count) * page
+            snapshot.externalBytes = UInt64(stats.external_page_count) * page
         }
 
         var swap = xsw_usage()

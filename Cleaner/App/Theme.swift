@@ -204,7 +204,7 @@ struct DeleteBar: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Button(role: .destructive, action: action) {
-                Text("\(verb) — free \(Format.bytes(bytes))")
+                Text(bytes > 0 ? "\(verb) — free \(Format.bytes(bytes))" : verb)
                     .font(.headline)
             }
             .buttonStyle(.borderedProminent)

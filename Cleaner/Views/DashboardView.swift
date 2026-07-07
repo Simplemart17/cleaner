@@ -12,7 +12,6 @@ struct DashboardView: View {
 #if os(macOS)
     @State private var memory = SystemStats.memorySnapshot()
 #endif
-    private let refresh = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ScrollView {
@@ -27,11 +26,16 @@ struct DashboardView: View {
             .padding()
         }
         .navigationTitle("Overview")
-        .onReceive(refresh) { _ in
-            storage = StorageSnapshot.current()
+        // .task cancels when the view disappears — no background refreshing
+        // while another section is open.
+        .task {
+            while !Task.isCancelled {
+                storage = StorageSnapshot.current()
 #if os(macOS)
-            memory = SystemStats.memorySnapshot()
+                memory = SystemStats.memorySnapshot()
 #endif
+                try? await Task.sleep(for: .seconds(5))
+            }
         }
     }
 
@@ -90,7 +94,7 @@ struct DashboardView: View {
                 }
                 SegmentBar(
                     segments: [
-                        .init(label: "App memory", value: Double(memory.activeBytes), color: Theme.accent),
+                        .init(label: "App memory", value: Double(memory.appBytes), color: Theme.accent),
                         .init(label: "Wired", value: Double(memory.wiredBytes), color: .indigo),
                         .init(label: "Compressed", value: Double(memory.compressedBytes), color: .orange),
                     ],
@@ -132,7 +136,7 @@ struct DashboardView: View {
         if fileScanner.wastedBytes > 0 {
             items.append(.init(
                 icon: "doc.on.doc",
-                text: "Duplicate files are wasting \(Format.bytes(fileScanner.wastedBytes)) in \(fileScanner.folderName ?? "the scanned folder").",
+                text: "Duplicate files are wasting up to \(Format.bytes(fileScanner.wastedBytes)) in \(fileScanner.folderName ?? "the scanned folder").",
                 destination: .duplicateFiles
             ))
         }

@@ -5,6 +5,8 @@ struct ScannedFile: Identifiable, Hashable {
     let url: URL
     let size: Int64
     let modified: Date
+    /// Filesystem identity — hard links to the same file share one value.
+    let resourceID: NSObject?
     var id: URL { url }
 
     var name: String { url.lastPathComponent }
@@ -16,7 +18,8 @@ struct DuplicateFileGroup: Identifiable {
     var files: [ScannedFile]
 
     var fileSize: Int64 { files.first?.size ?? 0 }
-    /// Space recovered if all copies but one are deleted.
+    /// Upper bound on space recovered if all copies but one are deleted
+    /// (APFS clones may free less).
     var wastedBytes: Int64 { fileSize * Int64(max(0, files.count - 1)) }
 }
 
@@ -45,13 +48,24 @@ final class FileScanner {
     var wastedBytes: Int64 { duplicateGroups.map(\.wastedBytes).reduce(0, +) }
 
     private var scopedURL: URL?
+    private var cancelFlag: CancelFlag?
 
     private static let largeFileMinimumBytes: Int64 = 25_000_000
     private static let largeFileLimit = 200
     private static let partialHashLimit = 128 * 1024
+    /// Above this size an extra middle+tail sampled hash runs before the
+    /// full-content hash, so multi-GB near-misses aren't read end to end.
+    private static let sampleStageMinimumBytes: Int64 = 64_000_000
+
+    func cancel() {
+        cancelFlag?.cancel()
+    }
 
     func scan(folder: URL) async {
-        guard phase != .scanning else { return }
+        guard phase != .scanning else {
+            lastError = "A scan is already running."
+            return
+        }
         phase = .scanning
         filesSeen = 0
         bytesSeen = 0
@@ -59,6 +73,8 @@ final class FileScanner {
         largeFiles = []
         lastError = nil
         folderName = folder.lastPathComponent
+        let cancel = CancelFlag()
+        cancelFlag = cancel
 
         // Keep the security scope open for the whole session so deletion of
         // results still works after the scan finishes.
@@ -72,16 +88,30 @@ final class FileScanner {
 
         progressText = "Listing files…"
         let files = await Task.detached(priority: .userInitiated) {
-            Self.enumerateFiles(in: folder)
+            Self.enumerateFiles(in: folder, cancel: cancel)
         }.value
+        if cancel.isCancelled {
+            phase = .idle
+            progressText = ""
+            return
+        }
         filesSeen = files.count
         bytesSeen = files.map(\.size).reduce(0, +)
 
         progressText = "Comparing \(files.count) files…"
-        await Task.yield()
         let groups = await Task.detached(priority: .userInitiated) {
-            Self.findDuplicates(in: files)
+            Self.findDuplicates(in: files, cancel: cancel) { hashed, toHash in
+                Task { @MainActor [weak self] in
+                    guard let self, self.phase == .scanning else { return }
+                    self.progressText = "Comparing contents — \(min(hashed, toHash)) of \(toHash) candidate files"
+                }
+            }
         }.value
+        if cancel.isCancelled {
+            phase = .idle
+            progressText = ""
+            return
+        }
 
         duplicateGroups = groups.sorted { $0.wastedBytes > $1.wastedBytes }
         largeFiles = files
@@ -93,35 +123,62 @@ final class FileScanner {
         phase = .done
     }
 
-    /// Moves files to the Trash where the platform supports it, otherwise
-    /// deletes them. Returns the number of bytes freed.
+    /// Moves files to the Trash and returns the number of bytes freed.
+    /// On macOS a file that can't be trashed is reported, never permanently
+    /// deleted. On iOS, locations without Trash support (some file
+    /// providers) fall back to immediate deletion, and that is reported.
     @discardableResult
     func delete(files: [ScannedFile]) async -> Int64 {
-        var freed: Int64 = 0
-        var failures: [String] = []
-        for file in files {
-            do {
-                do {
-                    try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
-                } catch {
-                    // iCloud Drive and some providers don't support trashing.
-                    try FileManager.default.removeItem(at: file.url)
-                }
-                freed += file.size
-            } catch {
-                failures.append(file.name)
-            }
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Self.performDelete(files: files)
+        }.value
+        if !outcome.failures.isEmpty {
+            lastError = "Couldn't move to the Trash: \(outcome.failures.prefix(3).joined(separator: ", "))"
+                + (outcome.failures.count > 3 ? " and \(outcome.failures.count - 3) more" : "")
+        } else if outcome.permanentlyDeleted > 0 {
+            lastError = "\(outcome.permanentlyDeleted) items were deleted immediately — their location doesn't support the Trash."
         }
-        if !failures.isEmpty {
-            lastError = "Could not delete: \(failures.prefix(3).joined(separator: ", "))"
-                + (failures.count > 3 ? " and \(failures.count - 3) more" : "")
-        }
-        lastFreedBytes += freed
-        removeFromResults(urls: Set(files.map(\.url)))
-        return freed
+        lastFreedBytes += outcome.freed
+        removeFromResults(urls: outcome.removedURLs)
+        return outcome.freed
     }
 
+    private struct DeleteOutcome {
+        var freed: Int64 = 0
+        var removedURLs = Set<URL>()
+        var failures: [String] = []
+        var permanentlyDeleted = 0
+    }
+
+    nonisolated private static func performDelete(files: [ScannedFile]) -> DeleteOutcome {
+        var outcome = DeleteOutcome()
+        for file in files {
+            do {
+                try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
+                outcome.freed += file.size
+                outcome.removedURLs.insert(file.url)
+            } catch {
+#if os(iOS)
+                // File-provider locations (iCloud Drive third-party apps)
+                // often lack Trash support; deleting is the expected path.
+                if (try? FileManager.default.removeItem(at: file.url)) != nil {
+                    outcome.freed += file.size
+                    outcome.removedURLs.insert(file.url)
+                    outcome.permanentlyDeleted += 1
+                } else {
+                    outcome.failures.append(file.name)
+                }
+#else
+                outcome.failures.append(file.name)
+#endif
+            }
+        }
+        return outcome
+    }
+
+    /// Only files that were actually deleted leave the results.
     private func removeFromResults(urls: Set<URL>) {
+        guard !urls.isEmpty else { return }
         duplicateGroups = duplicateGroups.compactMap { group in
             var group = group
             group.files.removeAll { urls.contains($0.url) }
@@ -132,8 +189,10 @@ final class FileScanner {
 
     // MARK: - Scanning (runs off the main actor)
 
-    nonisolated private static func enumerateFiles(in folder: URL) -> [ScannedFile] {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+    nonisolated private static func enumerateFiles(in folder: URL, cancel: CancelFlag) -> [ScannedFile] {
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey,
+        ]
         guard let enumerator = FileManager.default.enumerator(
             at: folder,
             includingPropertiesForKeys: keys,
@@ -141,46 +200,88 @@ final class FileScanner {
         ) else { return [] }
 
         var files: [ScannedFile] = []
+        var checked = 0
         for case let url as URL in enumerator {
+            checked += 1
+            if checked % 1024 == 0, cancel.isCancelled { return files }
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
                   values.isRegularFile == true,
                   let size = values.fileSize, size > 0 else { continue }
             files.append(ScannedFile(
                 url: url,
                 size: Int64(size),
-                modified: values.contentModificationDate ?? .distantPast
+                modified: values.contentModificationDate ?? .distantPast,
+                resourceID: values.fileResourceIdentifier as? NSObject
             ))
         }
         return files
     }
 
-    nonisolated private static func findDuplicates(in files: [ScannedFile]) -> [DuplicateFileGroup] {
+    nonisolated private static func findDuplicates(
+        in files: [ScannedFile],
+        cancel: CancelFlag,
+        onProgress: @escaping @Sendable (Int, Int) -> Void
+    ) -> [DuplicateFileGroup] {
         // Stage 1: only files with an identical byte size can be duplicates.
         var bySize: [Int64: [ScannedFile]] = [:]
         for file in files where file.size >= 1024 {
             bySize[file.size, default: []].append(file)
         }
+        let sizeBuckets = bySize.values.filter { $0.count > 1 }
+        let toHash = sizeBuckets.map(\.count).reduce(0, +)
+        var hashed = 0
 
         var groups: [DuplicateFileGroup] = []
-        for (_, candidates) in bySize where candidates.count > 1 {
+        for bucket in sizeBuckets {
+            if cancel.isCancelled { return groups }
+
+            // Hard links are one file on disk — deleting a "copy" frees
+            // nothing, so keep a single representative per identity.
+            var seenIDs = Set<NSObject>()
+            let candidates = bucket.filter { file in
+                file.resourceID.map { seenIDs.insert($0).inserted } ?? true
+            }
+            guard candidates.count > 1 else {
+                hashed += bucket.count
+                onProgress(hashed, toHash)
+                continue
+            }
+
             // Stage 2: hash only the first 128 KB to cheaply separate files.
             var byPartial: [String: [ScannedFile]] = [:]
             for file in candidates {
                 guard let partial = sha256(of: file.url, limit: partialHashLimit) else { continue }
                 byPartial[partial, default: []].append(file)
+                hashed += 1
+                if hashed % 20 == 0 { onProgress(hashed, toHash) }
             }
             for (_, partialMatches) in byPartial where partialMatches.count > 1 {
-                // Stage 3: full-content hash confirms true duplicates.
-                var byFull: [String: [ScannedFile]] = [:]
-                for file in partialMatches {
-                    guard let full = sha256(of: file.url, limit: nil) else { continue }
-                    byFull[full, default: []].append(file)
+                // Stage 2.5: for big files, a middle+tail sample avoids
+                // reading multi-GB head-identical non-duplicates end to end.
+                var sampleBuckets: [[ScannedFile]] = [partialMatches]
+                if partialMatches[0].size >= sampleStageMinimumBytes {
+                    var bySample: [String: [ScannedFile]] = [:]
+                    for file in partialMatches {
+                        guard let sample = sampledSHA256(of: file.url, size: file.size) else { continue }
+                        bySample[sample, default: []].append(file)
+                    }
+                    sampleBuckets = bySample.values.filter { $0.count > 1 }
                 }
-                for (checksum, matches) in byFull where matches.count > 1 {
-                    let sorted = matches.sorted { $0.modified < $1.modified }
-                    groups.append(DuplicateFileGroup(checksum: checksum, files: sorted))
+                // Stage 3: full-content hash confirms true duplicates.
+                for sampleBucket in sampleBuckets {
+                    if cancel.isCancelled { return groups }
+                    var byFull: [String: [ScannedFile]] = [:]
+                    for file in sampleBucket {
+                        guard let full = sha256(of: file.url, limit: nil) else { continue }
+                        byFull[full, default: []].append(file)
+                    }
+                    for (checksum, matches) in byFull where matches.count > 1 {
+                        let sorted = matches.sorted { $0.modified < $1.modified }
+                        groups.append(DuplicateFileGroup(checksum: checksum, files: sorted))
+                    }
                 }
             }
+            onProgress(hashed, toHash)
         }
         return groups
     }
@@ -197,6 +298,22 @@ final class FileScanner {
             guard let data = try? handle.read(upToCount: toRead), !data.isEmpty else { break }
             hasher.update(data: data)
             remaining -= data.count
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Hashes 128 KB from the middle and 128 KB from the tail (the head is
+    /// already known equal from the partial stage).
+    nonisolated private static func sampledSHA256(of url: URL, size: Int64) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        let chunk = 128 * 1024
+        for offset in [size / 2, max(0, size - Int64(chunk))] {
+            guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
+                  let data = try? handle.read(upToCount: chunk), !data.isEmpty else { return nil }
+            hasher.update(data: data)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
