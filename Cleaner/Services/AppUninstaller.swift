@@ -46,8 +46,16 @@ final class AppUninstaller {
         "/Library/Application Support/",
         "/Library/LaunchAgents/",
         "/Library/LaunchDaemons/",
+        "/Library/PrivilegedHelperTools/",
         "/Library/Preferences/",
         "/var/db/receipts/",
+    ]
+
+    /// Shared vendor folders named like a product — never delete these by
+    /// display-name alone; only an exact bundle-ID match is trustworthy.
+    nonisolated private static let sharedVendorNames: Set<String> = [
+        "google", "microsoft", "adobe", "mozilla", "apple", "logitech",
+        "oracle", "amazon", "dropbox", "zoom.us", "crashpad", "app store",
     ]
 
     func scanApps() async {
@@ -126,8 +134,20 @@ final class AppUninstaller {
             guard let bundle = Bundle(url: url),
                   let bundleID = bundle.bundleIdentifier else { continue }
             // Apple's own apps are SIP-protected and shouldn't be offered.
-            guard !bundleID.hasPrefix("com.apple.") else { continue }
+            // The bare "com.apple" (no trailing dot) must be excluded too, or
+            // its remnant matcher would sweep every com.apple.* system file.
+            guard bundleID != "com.apple", !bundleID.hasPrefix("com.apple.") else { continue }
             guard bundleID != ownBundleID else { continue }
+            // CFBundleIdentifier is read from the app's Info.plist and is
+            // interpolated into filesystem paths, so it's untrusted input.
+            // Apple restricts it to alphanumerics, '-', and '.'. Reject
+            // anything else — especially "/" and ".." that could traverse out
+            // of ~/Library and past the deletion guards.
+            let allowed = CharacterSet(charactersIn:
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+            guard !bundleID.isEmpty,
+                  !bundleID.contains(".."),
+                  bundleID.unicodeScalars.allSatisfy(allowed.contains) else { continue }
             let info = bundle.infoDictionary ?? [:]
             let name = (info["CFBundleDisplayName"] as? String)
                 ?? (info["CFBundleName"] as? String)
@@ -178,25 +198,65 @@ final class AppUninstaller {
             ))
         }
 
-        /// Name matches a remnant when it IS the bundle ID, extends it
-        /// ("com.foo.app.helper"), or is one of its file forms.
+        /// True only for the app's own reverse-DNS files: the bundle ID
+        /// itself, or a sub-namespace helper on a dot boundary
+        /// ("com.foo.app.helper", "com.foo.app.<UUID>.plist"). Deliberately
+        /// NOT the "<id>-" form (hyphens belong to *sibling* bundle IDs like
+        /// "com.foo.tool-helper") and never an Apple file.
         func matchesBundleID(_ name: String) -> Bool {
-            name == bundleID
-                || name.hasPrefix(bundleID + ".")
-                || name.hasPrefix(bundleID + "-")
+            guard name != "com.apple", !name.hasPrefix("com.apple.") else { return false }
+            if name == bundleID { return true }
+            // Only a specific (3+ component) ID may claim a sub-namespace, so
+            // "com" or "com.apple" can't sweep a whole vendor's files.
+            guard bundleID.filter({ $0 == "." }).count >= 2 else { return false }
+            return name.hasPrefix(bundleID + ".")
         }
-        /// Exact app-name folder match, guarded against short generic names.
+        /// bundleID appearing as whole dot-delimited components inside a
+        /// team-prefixed group-container name — so "com.foo.app" can't
+        /// swallow a sibling "com.foo.application".
+        func containsBundleIDComponents(_ name: String) -> Bool {
+            guard bundleID.filter({ $0 == "." }).count >= 2 else { return false }
+            var start = name.startIndex
+            while let r = name.range(of: bundleID, range: start..<name.endIndex) {
+                let leftOK = r.lowerBound == name.startIndex
+                    || name[name.index(before: r.lowerBound)] == "."
+                let rightOK = r.upperBound == name.endIndex
+                    || name[r.upperBound] == "." || name[r.upperBound] == "-"
+                if leftOK && rightOK { return true }
+                start = name.index(after: r.lowerBound)
+            }
+            return false
+        }
+        /// Exact app-name folder match for USER-LEVEL (trash, recoverable)
+        /// remnants only. Guarded against short generic names and shared
+        /// vendor folders. Never used to authorize a root delete.
         func matchesAppName(_ name: String) -> Bool {
-            app.name.count >= 4 && name.caseInsensitiveCompare(app.name) == .orderedSame
+            guard app.name.count >= 4,
+                  !Self.sharedVendorNames.contains(app.name.lowercased()) else { return false }
+            return name.caseInsensitiveCompare(app.name) == .orderedSame
         }
 
-        // Fixed, bundle-ID-exact locations.
-        add(home.appending(path: "Library/Containers/\(bundleID)"), kind: "App container")
-        add(home.appending(path: "Library/Saved Application State/\(bundleID).savedState"), kind: "Saved state")
-        add(home.appending(path: "Library/Application Scripts/\(bundleID)"), kind: "App scripts")
-        add(home.appending(path: "Library/Cookies/\(bundleID).binarycookies"), kind: "Cookies")
-        add(home.appending(path: "Library/HTTPStorages/\(bundleID)"), kind: "HTTP storage")
-        add(home.appending(path: "Library/WebKit/\(bundleID)"), kind: "WebKit data")
+        // Bundle-ID-keyed locations. Scanned as children (not exact paths)
+        // so sandboxed apps' per-XPC-service sub-containers
+        // ("com.foo.app.QuickLookExtension") are caught too. matchesBundleID
+        // handles the .savedState / .binarycookies suffixes via its dot rule.
+        let idKeyedDirs: [(path: String, kind: String)] = [
+            ("Library/Containers", "App container"),
+            ("Library/Saved Application State", "Saved state"),
+            ("Library/Application Scripts", "App scripts"),
+            ("Library/Cookies", "Cookies"),
+            ("Library/HTTPStorages", "HTTP storage"),
+            ("Library/WebKit", "WebKit data"),
+        ]
+        for dir in idKeyedDirs {
+            let parent = home.appending(path: dir.path)
+            for child in (try? fm.contentsOfDirectory(
+                at: parent, includingPropertiesForKeys: nil
+            )) ?? [] where matchesBundleID(child.deletingPathExtension().lastPathComponent)
+                || matchesBundleID(child.lastPathComponent) {
+                add(child, kind: dir.kind)
+            }
+        }
 
         // Folders matched by bundle ID or exact app name.
         let matchedDirs: [(path: String, kind: String)] = [
@@ -238,8 +298,10 @@ final class AppUninstaller {
             let name = child.lastPathComponent
             let suffix = name.split(separator: ".", maxSplits: 1)
                 .dropFirst().first.map(String.init) ?? ""
-            if name.contains(bundleID)
-                || (app.name.count >= 4 && suffix.caseInsensitiveCompare(app.name) == .orderedSame) {
+            if containsBundleIDComponents(name)
+                || (app.name.count >= 4
+                    && !Self.sharedVendorNames.contains(app.name.lowercased())
+                    && suffix.caseInsensitiveCompare(app.name) == .orderedSame) {
                 add(child, kind: "Group container")
             }
         }
@@ -252,19 +314,30 @@ final class AppUninstaller {
             add(child, kind: "Launch agent", launchItem: true)
         }
 
-        // Crash reports are named "<Executable>-2026-07-07-….ips".
-        let reports = home.appending(path: "Library/Logs/DiagnosticReports")
-        for child in (try? fm.contentsOfDirectory(
-            at: reports, includingPropertiesForKeys: nil
-        )) ?? [] where child.lastPathComponent.hasPrefix(app.executableName + "-") {
-            add(child, kind: "Crash reports")
+        // Crash reports are named "<Executable>-2026-07-07-….ips". Skip
+        // generic runtime executable names shared across unrelated apps.
+        let genericExecutables: Set<String> = [
+            "electron", "helper", "renderer", "main", "node", "python",
+            "java", "ruby", "perl", "app", "launcher", "updater",
+        ]
+        if app.executableName.count >= 4,
+           !genericExecutables.contains(app.executableName.lowercased()) {
+            let reports = home.appending(path: "Library/Logs/DiagnosticReports")
+            for child in (try? fm.contentsOfDirectory(
+                at: reports, includingPropertiesForKeys: nil
+            )) ?? [] where child.lastPathComponent.hasPrefix(app.executableName + "-") {
+                add(child, kind: "Crash reports")
+            }
         }
 
-        // System-level leftovers — removed via one admin prompt.
+        // System-level leftovers — removed permanently via one admin prompt,
+        // so matching is bundle-ID-ONLY (a reverse-DNS ownership signal).
+        // Display-name matching is never allowed to authorize a root delete.
         let systemDirs: [(path: String, kind: String, launch: Bool)] = [
             ("/Library/Application Support", "App Support (system)", false),
             ("/Library/LaunchAgents", "Launch agent (all users)", true),
             ("/Library/LaunchDaemons", "Launch daemon", true),
+            ("/Library/PrivilegedHelperTools", "Privileged helper", false),
             ("/Library/Preferences", "Preferences (system)", false),
         ]
         for dir in systemDirs {
@@ -274,8 +347,7 @@ final class AppUninstaller {
             )) ?? [] {
                 let name = child.lastPathComponent
                 let stem = child.deletingPathExtension().lastPathComponent
-                if matchesBundleID(name) || matchesBundleID(stem)
-                    || (dir.kind == "App Support (system)" && matchesAppName(name)) {
+                if matchesBundleID(name) || matchesBundleID(stem) {
                     add(child, kind: dir.kind, admin: true, launchItem: dir.launch)
                 }
             }
@@ -338,14 +410,26 @@ final class AppUninstaller {
                 commands.append("rm -rf \(AdminShell.quote(remnant.url.path))")
             }
             if AdminShell.run(commands.joined(separator: "; ")) {
-                outcome.freed += adminRemnants.map(\.bytes).reduce(0, +)
+                // rm -rf can exit 0 while leaving a locked path behind — only
+                // credit remnants that are actually gone, and report the rest.
+                for remnant in adminRemnants {
+                    if fm.fileExists(atPath: remnant.url.path) {
+                        outcome.failures.append(remnant.url.lastPathComponent)
+                    } else {
+                        outcome.freed += remnant.bytes
+                    }
+                }
             } else {
                 outcome.failures.append("system-level items (admin authorization failed)")
             }
         }
 
-        // 3. Flush cached preferences so cfprefsd can't resurrect the plist.
-        _ = runProcess("/usr/bin/defaults", ["delete", app.bundleID])
+        // 3. Flush cached preferences so cfprefsd can't resurrect the plist —
+        //    only when the user actually chose to remove Preferences, since
+        //    `defaults delete` permanently drops the domain's backing file.
+        if remnants.contains(where: { $0.kind == "Preferences" }) {
+            _ = runProcess("/usr/bin/defaults", ["delete", app.bundleID])
+        }
 
         // 4. The app bundle itself, last — a failure above leaves the app
         // intact and re-scannable.

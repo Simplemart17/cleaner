@@ -130,7 +130,9 @@ struct UninstallSheet: View {
         .frame(minWidth: 580, minHeight: 480)
         .task {
             await uninstaller.scanRemnants(for: app)
-            selected = Set(uninstaller.remnants.map(\.id))
+            // Preselect only user-level (recoverable, trashed) remnants.
+            // Permanent root-level deletions stay opt-in.
+            selected = Set(uninstaller.remnants.filter { !$0.requiresAdmin }.map(\.id))
         }
         .confirmationDialog(
             "Uninstall \(app.name)?",
@@ -215,9 +217,17 @@ struct UninstallSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Section("Leftover files (\(uninstaller.remnants.count))") {
+                        Section {
                             ForEach(uninstaller.remnants) { remnant in
                                 row(remnant)
+                            }
+                        } header: {
+                            Text("Leftover files (\(uninstaller.remnants.count))")
+                        } footer: {
+                            if uninstaller.remnants.contains(where: \.requiresAdmin) {
+                                Text("Items marked Admin are system-level and removed permanently — they're left unchecked by default. If this app added a login item, check System Settings → General → Login Items after uninstalling.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
