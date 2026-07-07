@@ -1,0 +1,48 @@
+name: Cleaner
+options:
+  bundleIdPrefix: ca.abmtax
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Cleaner-iOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Cleaner
+    info:
+      path: Support/Info-iOS.plist
+      properties:
+        CFBundleDisplayName: Cleaner
+        NSPhotoLibraryUsageDescription: Cleaner scans your photo library to find duplicate and similar photos, screenshots, and large videos so you can review and delete them to free up space.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ca.abmtax.cleaner
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+  Cleaner-macOS:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Cleaner
+    info:
+      path: Support/Info-macOS.plist
+      properties:
+        CFBundleDisplayName: Cleaner
+        NSPhotoLibraryUsageDescription: Cleaner scans your photo library to find duplicate and similar photos, screenshots, and large videos so you can review and delete them to free up space.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ca.abmtax.cleaner.mac
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: NO
