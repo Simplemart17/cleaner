@@ -9,6 +9,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
     case storageMap
     case caches
     case systemData
+    case uninstaller
     case startupItems
 #endif
     case system
@@ -25,6 +26,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
         case .storageMap: return "Storage Map"
         case .caches: return "Caches & Junk"
         case .systemData: return "System Data"
+        case .uninstaller: return "Uninstall Apps"
         case .startupItems: return "Startup Items"
 #endif
         case .system: return "Performance"
@@ -41,6 +43,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
         case .storageMap: return "square.grid.3x3.topleft.filled"
         case .caches: return "trash.slash"
         case .systemData: return "internaldrive"
+        case .uninstaller: return "xmark.bin"
         case .startupItems: return "power"
 #endif
         case .system: return "cpu"
@@ -65,6 +68,7 @@ struct ContentView: View {
                     row(.storageMap)
                     row(.caches)
                     row(.systemData)
+                    row(.uninstaller)
 #endif
                 }
                 Section("Speed") {
@@ -106,6 +110,7 @@ struct ContentView: View {
         case .storageMap: StorageMapView()
         case .caches: CachesView()
         case .systemData: SystemDataView()
+        case .uninstaller: UninstallAppsView()
         case .startupItems: StartupItemsView()
 #endif
         case .system: SystemView()

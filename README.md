@@ -13,6 +13,7 @@ One shared codebase, two targets:
 | Storage Map — zoomable treemap of any folder, every file drawn to scale | — | ✅ |
 | Caches, logs, Xcode junk, old device backups, Trash | — | ✅ |
 | System Data breakdown — TM local snapshots, container/Electron caches, temp, unified logs, VM images | — | ✅ |
+| App uninstaller — removes an app plus every remnant (containers, prefs, caches, launch items, receipts) | — | ✅ |
 | Startup items audit (launch agents/daemons) + disable | — | ✅ |
 | Live memory pressure, swap, CPU load, heaviest processes | — | ✅ |
 | Free inactive memory (`purge`, asks for admin password) | — | ✅ |

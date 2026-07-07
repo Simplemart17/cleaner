@@ -217,6 +217,7 @@ struct DashboardView: View {
                     : "\(Format.bytes(cacheScanner.totalBytes)) reclaimable"
             )
             toolCard(.systemData, subtitle: "Open up the opaque System Data")
+            toolCard(.uninstaller, subtitle: "Remove apps and every trace of them")
             toolCard(.startupItems, subtitle: "Audit what launches at login")
 #endif
             toolCard(.system, subtitle: "Memory, load, and heavy apps")
