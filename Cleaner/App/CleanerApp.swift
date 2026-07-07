@@ -8,6 +8,7 @@ struct CleanerApp: App {
     @State private var cacheScanner = CacheScanner()
     @State private var launchItems = LaunchItemsScanner()
     @State private var diskMap = DiskMapScanner()
+    @State private var systemData = SystemDataScanner()
 #endif
 
     var body: some Scene {
@@ -19,6 +20,7 @@ struct CleanerApp: App {
                 .environment(cacheScanner)
                 .environment(launchItems)
                 .environment(diskMap)
+                .environment(systemData)
                 .frame(minWidth: 900, minHeight: 620)
 #endif
                 .tint(Theme.accent)

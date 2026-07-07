@@ -8,6 +8,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
 #if os(macOS)
     case storageMap
     case caches
+    case systemData
     case startupItems
 #endif
     case system
@@ -23,6 +24,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
 #if os(macOS)
         case .storageMap: return "Storage Map"
         case .caches: return "Caches & Junk"
+        case .systemData: return "System Data"
         case .startupItems: return "Startup Items"
 #endif
         case .system: return "Performance"
@@ -38,6 +40,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
 #if os(macOS)
         case .storageMap: return "square.grid.3x3.topleft.filled"
         case .caches: return "trash.slash"
+        case .systemData: return "internaldrive"
         case .startupItems: return "power"
 #endif
         case .system: return "cpu"
@@ -61,6 +64,7 @@ struct ContentView: View {
 #if os(macOS)
                     row(.storageMap)
                     row(.caches)
+                    row(.systemData)
 #endif
                 }
                 Section("Speed") {
@@ -101,6 +105,7 @@ struct ContentView: View {
 #if os(macOS)
         case .storageMap: StorageMapView()
         case .caches: CachesView()
+        case .systemData: SystemDataView()
         case .startupItems: StartupItemsView()
 #endif
         case .system: SystemView()

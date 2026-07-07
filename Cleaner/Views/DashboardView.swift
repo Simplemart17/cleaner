@@ -212,6 +212,7 @@ struct DashboardView: View {
                     ? "Caches, logs, Xcode junk, Trash"
                     : "\(Format.bytes(cacheScanner.totalBytes)) reclaimable"
             )
+            toolCard(.systemData, subtitle: "Open up the opaque System Data")
             toolCard(.startupItems, subtitle: "Audit what launches at login")
 #endif
             toolCard(.system, subtitle: "Memory, load, and heavy apps")
