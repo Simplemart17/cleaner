@@ -52,11 +52,20 @@ final class PhotoScanner {
 
     var exactGroups: [PhotoDuplicateGroup] = []
     var similarGroups: [PhotoDuplicateGroup] = []
+    var videoGroups: [PhotoDuplicateGroup] = []
     var screenshots: [LargeMediaItem] = []
     var largeVideos: [LargeMediaItem] = []
+    /// Likely out-of-focus shots — review-only, never auto-selected.
+    var blurryPhotos: [LargeMediaItem] = []
     /// Photos skipped because their originals aren't downloaded from iCloud.
     var unanalyzedCount = 0
+    /// Bytes sent to Recently Deleted this session but not yet freed — Photos
+    /// holds them ~30 days. Surfaced so the freed number stays honest.
+    var pendingRecentlyDeletedBytes: Int64 = 0
     var lastError: String?
+
+    /// Below this Laplacian variance a photo is flagged as blurry.
+    static let blurThreshold: Double = 55
 
     /// Per-asset sizes computed once during the scan so views never hit the
     /// Photos database from `body`.
@@ -69,6 +78,7 @@ final class PhotoScanner {
     var reclaimableBytes: Int64 {
         exactGroups.map(\.reclaimableBytes).reduce(0, +)
             + similarGroups.map(\.reclaimableBytes).reduce(0, +)
+            + videoGroups.map(\.reclaimableBytes).reduce(0, +)
     }
 
     func bytes(for id: String) -> Int64 { sizeByID[id] ?? 0 }
@@ -105,8 +115,10 @@ final class PhotoScanner {
         progressText = "Fetching photo library…"
         exactGroups = []
         similarGroups = []
+        videoGroups = []
         screenshots = []
         largeVideos = []
+        blurryPhotos = []
         sizeByID = [:]
         unanalyzedCount = 0
         lastError = nil
@@ -165,7 +177,8 @@ final class PhotoScanner {
             let largeVideos = videoItems
                 .filter { $0.bytes >= Self.largeVideoMinimumBytes || ($0.bytes == 0 && $0.asset.duration >= 180) }
                 .sorted { $0.bytes > $1.bytes }
-            return (groups: groups, videos: largeVideos)
+            let videoDupes = Self.groupVideos(videoAssets, cancel: cancel)
+            return (groups: groups, videos: largeVideos, videoGroups: videoDupes)
         }.value
 
         if cancel.isCancelled {
@@ -175,16 +188,19 @@ final class PhotoScanner {
         }
 
         var sizes = analysis.sizes
-        for group in grouped.groups.exact + grouped.groups.similar {
+        for group in grouped.groups.exact + grouped.groups.similar + grouped.videoGroups {
             for (id, bytes) in group.memberSizes { sizes[id] = bytes }
         }
         for video in grouped.videos { sizes[video.asset.localIdentifier] = video.bytes }
+        for item in analysis.blurry { sizes[item.asset.localIdentifier] = item.bytes }
 
         sizeByID = sizes
         exactGroups = grouped.groups.exact.map(\.group)
         similarGroups = grouped.groups.similar.map(\.group)
+        videoGroups = grouped.videoGroups.map(\.group)
         screenshots = analysis.screenshots
         largeVideos = grouped.videos
+        blurryPhotos = analysis.blurry.sorted { $0.bytes > $1.bytes }
         unanalyzedCount = analysis.unanalyzed
         progressText = ""
         phase = .done
@@ -192,14 +208,26 @@ final class PhotoScanner {
 
     /// Deletes assets through Photos; the system shows its own confirmation
     /// and the items land in Recently Deleted (recoverable for ~30 days).
+    /// Space isn't actually freed until the user empties Recently Deleted, so
+    /// the freed bytes are tracked as *pending*, not credited as reclaimed.
     func delete(assets: [PHAsset]) async -> Bool {
         guard !assets.isEmpty else { return true }
+        let bytes = assets.reduce(Int64(0)) { $0 + self.bytes(for: $1.localIdentifier) }
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.deleteAssets(assets as NSArray)
             }
             let removedIDs = Set(assets.map(\.localIdentifier))
             prune(removedIDs: removedIDs)
+            pendingRecentlyDeletedBytes += bytes
+            CleanupHistory.shared.record(
+                tool: "Photos",
+                summary: "Sent \(assets.count) items to Recently Deleted",
+                freed: bytes,
+                items: assets.map {
+                    HistoryItem(originalPath: $0.localIdentifier, trashedPath: nil, permanent: false)
+                }
+            )
             return true
         } catch {
             lastError = error.localizedDescription
@@ -221,8 +249,10 @@ final class PhotoScanner {
         }
         exactGroups = prune(exactGroups)
         similarGroups = prune(similarGroups)
+        videoGroups = prune(videoGroups)
         screenshots.removeAll { removedIDs.contains($0.asset.localIdentifier) }
         largeVideos.removeAll { removedIDs.contains($0.asset.localIdentifier) }
+        blurryPhotos.removeAll { removedIDs.contains($0.asset.localIdentifier) }
         for id in removedIDs { sizeByID.removeValue(forKey: id) }
     }
 
@@ -231,6 +261,7 @@ final class PhotoScanner {
     private struct Analysis {
         var hashes: [(index: Int, hash: UInt64)]
         var screenshots: [LargeMediaItem]
+        var blurry: [LargeMediaItem]
         var sizes: [String: Int64]
         /// Only images whose pixels couldn't be loaded (iCloud-offloaded) —
         /// featureless images are skipped deliberately and not counted here.
@@ -247,6 +278,7 @@ final class PhotoScanner {
         let lock = NSLock()
         var hashes: [(index: Int, hash: UInt64)] = []
         var screenshots: [LargeMediaItem] = []
+        var blurry: [LargeMediaItem] = []
         var sizes: [String: Int64] = [:]
         var done = 0
         var notLoaded = 0
@@ -257,10 +289,18 @@ final class PhotoScanner {
             autoreleasepool {
                 guard !cancel.isCancelled else { return }
                 let asset = assets[index]
-                let (hash, imageLoaded) = Self.hash(for: asset)
+                let isScreenshot = asset.mediaSubtypes.contains(.photoScreenshot)
+                let (hash, imageLoaded, sharpness) = Self.hash(for: asset)
                 var screenshot: LargeMediaItem?
-                if asset.mediaSubtypes.contains(.photoScreenshot) {
+                if isScreenshot {
                     screenshot = LargeMediaItem(asset: asset, bytes: Self.estimatedBytes(of: asset))
+                }
+                // Flag blurry only for real photos (not screenshots), and
+                // never for tiny thumbnails where the metric is unreliable.
+                var blurryItem: LargeMediaItem?
+                if !isScreenshot, let sharpness, sharpness < blurThreshold,
+                   asset.pixelWidth >= 512, asset.pixelHeight >= 512 {
+                    blurryItem = LargeMediaItem(asset: asset, bytes: Self.estimatedBytes(of: asset))
                 }
                 lock.lock()
                 if let hash { hashes.append((index, hash)) }
@@ -268,6 +308,10 @@ final class PhotoScanner {
                 if let screenshot {
                     screenshots.append(screenshot)
                     sizes[asset.localIdentifier] = screenshot.bytes
+                }
+                if let blurryItem {
+                    blurry.append(blurryItem)
+                    sizes[asset.localIdentifier] = blurryItem.bytes
                 }
                 done += 1
                 let count = done
@@ -283,14 +327,17 @@ final class PhotoScanner {
         return Analysis(
             hashes: hashes,
             screenshots: screenshots,
+            blurry: blurry,
             sizes: sizes,
             unanalyzed: notLoaded
         )
     }
 
     /// `imageLoaded` distinguishes "no local pixels" (iCloud-offloaded) from
-    /// a deliberate featureless-image skip.
-    nonisolated private static func hash(for asset: PHAsset) -> (hash: UInt64?, imageLoaded: Bool) {
+    /// a deliberate featureless-image skip. `sharpness` is the blur metric.
+    nonisolated private static func hash(
+        for asset: PHAsset
+    ) -> (hash: UInt64?, imageLoaded: Bool, sharpness: Double?) {
         let options = PHImageRequestOptions()
         options.isSynchronous = true
         options.deliveryMode = .fastFormat
@@ -298,6 +345,7 @@ final class PhotoScanner {
         options.isNetworkAccessAllowed = false
 
         var result: UInt64?
+        var sharpness: Double?
         var loaded = false
         PHImageManager.default().requestImage(
             for: asset,
@@ -314,9 +362,40 @@ final class PhotoScanner {
             if let cgImage {
                 loaded = true
                 result = PerceptualHash.dHash(cgImage)
+                sharpness = PerceptualHash.sharpness(cgImage)
             }
         }
-        return (result, loaded)
+        return (result, loaded, sharpness)
+    }
+
+    /// Groups videos whose poster frames hash identically and whose duration
+    /// and dimensions match — re-downloaded/AirDropped copies waste more per
+    /// item than photo dupes but are otherwise only listed as "large".
+    nonisolated private static func groupVideos(
+        _ assets: [PHAsset], cancel: CancelFlag
+    ) -> [SizedGroup] {
+        guard assets.count > 1 else { return [] }
+        // Key: poster dHash + rounded duration + dimensions. Only videos that
+        // agree on all three are called duplicates.
+        var byKey: [String: [Int]] = [:]
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: assets.count) { index in
+            autoreleasepool {
+                guard !cancel.isCancelled else { return }
+                let asset = assets[index]
+                let (hash, loaded, _) = Self.hash(for: asset)
+                guard loaded, let hash else { return }
+                let key = "\(hash)-\(Int(asset.duration.rounded()))-\(asset.pixelWidth)x\(asset.pixelHeight)"
+                lock.lock(); byKey[key, default: []].append(index); lock.unlock()
+            }
+        }
+        var groups: [SizedGroup] = []
+        for key in byKey.keys.sorted() {
+            let indices = byKey[key]!
+            guard indices.count > 1 else { continue }
+            groups.append(makeGroup(indices: indices, assets: assets, isExact: true))
+        }
+        return groups.sorted { $0.group.reclaimableBytes > $1.group.reclaimableBytes }
     }
 
     nonisolated static func estimatedBytes(of asset: PHAsset) -> Int64 {

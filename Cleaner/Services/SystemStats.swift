@@ -114,6 +114,25 @@ enum SystemStats {
         return snapshot
     }
 
+    /// Never-kill list: killing these logs the user out or panics the kernel.
+    private static let protectedProcessNames: Set<String> = [
+        "kernel_task", "launchd", "WindowServer", "loginwindow", "logind",
+        "SystemUIServer", "Dock", "Finder", "coreaudiod", "cfprefsd",
+        "mds", "mds_stores", "opendirectoryd", "securityd", "syslogd",
+    ]
+
+    enum QuitResult { case ok, protected, failed }
+
+    /// Sends SIGTERM (graceful) or SIGKILL (force) to a process, refusing the
+    /// handful whose death would take down the session or the kernel.
+    static func quit(pid: Int32, name: String, force: Bool) -> QuitResult {
+        guard pid > 1, !protectedProcessNames.contains(name) else { return .protected }
+        let result = kill(pid, force ? SIGKILL : SIGTERM)
+        if result == 0 { return .ok }
+        // ESRCH = already gone, which is the outcome we wanted.
+        return errno == ESRCH ? .ok : .failed
+    }
+
     /// Samples the heaviest processes by resident memory using `ps`, the same
     /// data Activity Monitor shows. Requires a non-sandboxed build.
     static func topProcesses(limit: Int = 15) -> [ProcessSample] {

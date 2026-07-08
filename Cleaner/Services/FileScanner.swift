@@ -47,7 +47,7 @@ final class FileScanner {
 
     var wastedBytes: Int64 { duplicateGroups.map(\.wastedBytes).reduce(0, +) }
 
-    private var scopedURL: URL?
+    private var scopedURLs: [URL] = []
     private var cancelFlag: CancelFlag?
     private var deleting = false
 
@@ -63,33 +63,50 @@ final class FileScanner {
     }
 
     func scan(folder: URL) async {
+        await scan(folders: [folder])
+    }
+
+    /// Scans one or more folders in a single pass, so duplicates that live
+    /// ACROSS Downloads/Desktop/Documents are found (they can't be with a
+    /// per-folder scan).
+    func scan(folders: [URL]) async {
         guard phase != .scanning else {
             lastError = "A scan is already running."
             return
         }
+        guard !folders.isEmpty else { return }
         phase = .scanning
         filesSeen = 0
         bytesSeen = 0
         duplicateGroups = []
         largeFiles = []
         lastError = nil
-        folderName = folder.lastPathComponent
+        folderName = folders.count == 1
+            ? folders[0].lastPathComponent
+            : "\(folders.count) folders"
         let cancel = CancelFlag()
         cancelFlag = cancel
 
-        // Keep the security scope open for the whole session so deletion of
+        // Keep security scopes open for the whole session so deletion of
         // results still works after the scan finishes.
-        if let previous = scopedURL {
-            previous.stopAccessingSecurityScopedResource()
-            scopedURL = nil
-        }
-        if folder.startAccessingSecurityScopedResource() {
-            scopedURL = folder
-        }
+        for previous in scopedURLs { previous.stopAccessingSecurityScopedResource() }
+        scopedURLs = folders.filter { $0.startAccessingSecurityScopedResource() }
+        let exclusions = Exclusions.shared.snapshot()
 
         progressText = "Listing files…"
         let files = await Task.detached(priority: .userInitiated) {
-            Self.enumerateFiles(in: folder, cancel: cancel)
+            () -> [ScannedFile] in
+            // De-dup roots so a folder and its ancestor don't double-count.
+            let roots = Self.minimalRoots(folders)
+            var all: [ScannedFile] = []
+            var seen = Set<URL>()
+            for root in roots {
+                for file in Self.enumerateFiles(in: root, cancel: cancel, exclusions: exclusions)
+                where seen.insert(file.url).inserted {
+                    all.append(file)
+                }
+            }
+            return all
         }.value
         if cancel.isCancelled {
             phase = .idle
@@ -143,6 +160,12 @@ final class FileScanner {
             lastError = "\(outcome.permanentlyDeleted) items were deleted immediately — their location doesn't support the Trash."
         }
         lastFreedBytes += outcome.freed
+        if !outcome.historyItems.isEmpty {
+            CleanupHistory.shared.record(
+                tool: "Duplicate Files", summary: "Removed \(outcome.historyItems.count) files",
+                freed: outcome.freed, items: outcome.historyItems
+            )
+        }
         removeFromResults(urls: outcome.removedURLs)
         return outcome.freed
     }
@@ -152,29 +175,24 @@ final class FileScanner {
         var removedURLs = Set<URL>()
         var failures: [String] = []
         var permanentlyDeleted = 0
+        var historyItems: [HistoryItem] = []
     }
 
     nonisolated private static func performDelete(files: [ScannedFile]) -> DeleteOutcome {
         var outcome = DeleteOutcome()
         for file in files {
-            do {
-                try FileManager.default.trashItem(at: file.url, resultingItemURL: nil)
+            let result = TrashService.trash(file.url)
+            if result.ok {
                 outcome.freed += file.size
                 outcome.removedURLs.insert(file.url)
-            } catch {
-#if os(iOS)
-                // File-provider locations (iCloud Drive third-party apps)
-                // often lack Trash support; deleting is the expected path.
-                if (try? FileManager.default.removeItem(at: file.url)) != nil {
-                    outcome.freed += file.size
-                    outcome.removedURLs.insert(file.url)
-                    outcome.permanentlyDeleted += 1
-                } else {
-                    outcome.failures.append(file.name)
-                }
-#else
+                if result.permanent { outcome.permanentlyDeleted += 1 }
+                outcome.historyItems.append(HistoryItem(
+                    originalPath: file.url.path,
+                    trashedPath: result.trashedURL?.path,
+                    permanent: result.permanent
+                ))
+            } else {
                 outcome.failures.append(file.name)
-#endif
             }
         }
         return outcome
@@ -193,7 +211,20 @@ final class FileScanner {
 
     // MARK: - Scanning (runs off the main actor)
 
-    nonisolated private static func enumerateFiles(in folder: URL, cancel: CancelFlag) -> [ScannedFile] {
+    /// Drops any folder that is contained within another selected folder, so
+    /// picking both ~/Downloads and ~/Downloads/Sub doesn't scan twice.
+    nonisolated private static func minimalRoots(_ folders: [URL]) -> [URL] {
+        let standardized = folders.map { $0.standardizedFileURL }
+        return standardized.filter { candidate in
+            !standardized.contains { other in
+                other != candidate && candidate.path.hasPrefix(other.path + "/")
+            }
+        }
+    }
+
+    nonisolated private static func enumerateFiles(
+        in folder: URL, cancel: CancelFlag, exclusions: ExclusionSnapshot
+    ) -> [ScannedFile] {
         let keys: [URLResourceKey] = [
             .isRegularFileKey, .fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey,
         ]
@@ -208,6 +239,10 @@ final class FileScanner {
         for case let url as URL in enumerator {
             checked += 1
             if checked % 1024 == 0, cancel.isCancelled { return files }
+            if exclusions.isExcluded(url) {
+                enumerator.skipDescendants()
+                continue
+            }
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
                   values.isRegularFile == true,
                   let size = values.fileSize, size > 0 else { continue }

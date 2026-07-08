@@ -44,12 +44,33 @@ final class CacheScanner {
             (home.appending(path: "Library/Developer/CoreSimulator/Caches"), "Xcode"),
             (home.appending(path: "Library/Application Support/MobileSync/Backup"), "Device backups"),
         ]
+        // Developer package-manager caches — safely regenerable, often many
+        // GB, and outside ~/Library/Caches so nothing else finds them.
+        let devCaches: [(path: String, name: String)] = [
+            (".npm/_cacache", "npm"),
+            ("Library/Caches/Yarn", "Yarn"),
+            ("Library/pnpm/store", "pnpm"),
+            (".gradle/caches", "Gradle"),
+            (".m2/repository", "Maven"),
+            (".cargo/registry", "Rust cargo"),
+            ("go/pkg/mod", "Go modules"),
+            (".cocoapods/repos", "CocoaPods"),
+            ("Library/Caches/Homebrew", "Homebrew"),
+            (".cache/pip", "pip"),
+            (".pub-cache", "Dart pub"),
+        ]
         // Locations measured as a single entry.
-        let singles: [(url: URL, category: String, permanent: Bool)] = [
+        var singles: [(url: URL, category: String, permanent: Bool)] = [
             (home.appending(path: ".Trash"), "Trash", true),
             (home.appending(path: "Library/Developer/Xcode/iOS DeviceSupport"), "Xcode", false),
             (home.appending(path: "Library/Developer/Xcode/Archives"), "Xcode", false),
         ]
+        for dev in devCaches {
+            singles.append((home.appending(path: dev.path), "Developer", false))
+        }
+        let devDisplayNames = Dictionary(uniqueKeysWithValues:
+            devCaches.map { (home.appending(path: $0.path).path, $0.name) })
+        let exclusions = Exclusions.shared.snapshot()
 
         let found = await Task.detached(priority: .userInitiated) {
             var results: [CacheEntry] = []
@@ -60,6 +81,7 @@ final class CacheScanner {
                     options: [.skipsHiddenFiles]
                 ) else { continue }
                 for child in children {
+                    if exclusions.isExcluded(child) { continue }
                     let size = Self.directorySize(child)
                     guard size > 1024 * 1024 else { continue }
                     results.append(CacheEntry(
@@ -72,11 +94,20 @@ final class CacheScanner {
                 }
             }
             for single in singles {
+                if exclusions.isExcluded(single.url) { continue }
                 let size = Self.directorySize(single.url)
                 guard size > 1024 * 1024 else { continue }
+                let name: String
+                if single.category == "Trash" {
+                    name = "Trash"
+                } else if let dev = devDisplayNames[single.url.path] {
+                    name = "\(dev) cache"
+                } else {
+                    name = single.url.lastPathComponent
+                }
                 results.append(CacheEntry(
                     url: single.url,
-                    name: single.category == "Trash" ? "Trash" : single.url.lastPathComponent,
+                    name: name,
                     bytes: size,
                     category: single.category,
                     permanentDelete: single.permanent
@@ -99,6 +130,7 @@ final class CacheScanner {
         var freed: Int64 = 0
         var failures: [String] = []
         var partials: [String] = []
+        var historyItems: [HistoryItem] = []
         // Empty the Trash first: otherwise entries trashed earlier in this
         // same batch would be permanently destroyed moments later.
         let ordered = selection.sorted { $0.permanentDelete && !$1.permanentDelete }
@@ -107,6 +139,13 @@ final class CacheScanner {
                 Self.remove(entry: entry)
             }.value
             freed += result.freed
+            if result.freed > 0 {
+                historyItems.append(HistoryItem(
+                    originalPath: entry.url.path,
+                    trashedPath: result.trashedURL?.path,
+                    permanent: entry.permanentDelete
+                ))
+            }
             if result.complete {
                 entries.removeAll { $0.id == entry.id }
             } else if result.freed > 0 {
@@ -124,11 +163,17 @@ final class CacheScanner {
         } else if !partials.isEmpty {
             lastError = "Some in-use files were skipped in: \(partials.joined(separator: ", ")). Quit apps and clean again for the rest."
         }
+        if !historyItems.isEmpty {
+            CleanupHistory.shared.record(
+                tool: "Caches & Junk", summary: "Cleaned \(historyItems.count) items",
+                freed: freed, items: historyItems
+            )
+        }
         lastFreedBytes += freed
         return freed
     }
 
-    nonisolated private static func remove(entry: CacheEntry) -> (freed: Int64, complete: Bool) {
+    nonisolated private static func remove(entry: CacheEntry) -> (freed: Int64, complete: Bool, trashedURL: URL?) {
         let fm = FileManager.default
         if entry.permanentDelete {
             // Emptying the Trash: remove its contents, keep the folder.
@@ -148,14 +193,12 @@ final class CacheScanner {
                     failed += 1
                 }
             }
-            return (freed, failed == 0)
+            return (freed, failed == 0, nil)
         } else {
-            do {
-                try fm.trashItem(at: entry.url, resultingItemURL: nil)
-                return (entry.bytes, true)
-            } catch {
-                return (0, false)
-            }
+            let outcome = TrashService.trash(entry.url)
+            return outcome.ok
+                ? (entry.bytes, true, outcome.trashedURL)
+                : (0, false, nil)
         }
     }
 

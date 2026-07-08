@@ -4,6 +4,7 @@ struct DashboardView: View {
     @Binding var selection: AppSection?
     @Environment(PhotoScanner.self) private var photoScanner
     @Environment(FileScanner.self) private var fileScanner
+    @Environment(StorageCategoryScanner.self) private var storageCategory
 #if os(macOS)
     @Environment(CacheScanner.self) private var cacheScanner
 #endif
@@ -17,6 +18,7 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroCard
+                StorageBreakdownCard(scanner: storageCategory)
 #if os(macOS)
                 memoryCard
 #endif
@@ -194,6 +196,9 @@ struct DashboardView: View {
 
     private var toolGrid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+#if os(macOS)
+            toolCard(.smartScan, subtitle: "One click — clean all safe junk")
+#endif
             toolCard(
                 .photos, subtitle: photoScanner.phase == .done
                     ? "\(photoScanner.exactGroups.count + photoScanner.similarGroups.count) duplicate groups found"
@@ -219,8 +224,10 @@ struct DashboardView: View {
             toolCard(.systemData, subtitle: "Open up the opaque System Data")
             toolCard(.uninstaller, subtitle: "Remove apps and every trace of them")
             toolCard(.startupItems, subtitle: "Audit what launches at login")
+            toolCard(.maintenance, subtitle: "DNS, Spotlight, and upkeep fixes")
 #endif
             toolCard(.system, subtitle: "Memory, load, and heavy apps")
+            toolCard(.history, subtitle: "What was cleaned — with undo")
         }
     }
 

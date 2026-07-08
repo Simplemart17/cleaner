@@ -2,6 +2,9 @@ import SwiftUI
 
 enum AppSection: String, Hashable, CaseIterable, Identifiable {
     case dashboard
+#if os(macOS)
+    case smartScan
+#endif
     case photos
     case duplicateFiles
     case largeFiles
@@ -11,14 +14,20 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
     case systemData
     case uninstaller
     case startupItems
+    case maintenance
 #endif
     case system
+    case history
+    case settings
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .dashboard: return "Overview"
+#if os(macOS)
+        case .smartScan: return "Smart Scan"
+#endif
         case .photos: return "Photos"
         case .duplicateFiles: return "Duplicate Files"
         case .largeFiles: return "Large Files"
@@ -28,14 +37,20 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
         case .systemData: return "System Data"
         case .uninstaller: return "Uninstall Apps"
         case .startupItems: return "Startup Items"
+        case .maintenance: return "Maintenance"
 #endif
         case .system: return "Performance"
+        case .history: return "History"
+        case .settings: return "Settings"
         }
     }
 
     var icon: String {
         switch self {
         case .dashboard: return "gauge.with.dots.needle.50percent"
+#if os(macOS)
+        case .smartScan: return "sparkles"
+#endif
         case .photos: return "photo.on.rectangle.angled"
         case .duplicateFiles: return "doc.on.doc"
         case .largeFiles: return "shippingbox"
@@ -45,8 +60,11 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
         case .systemData: return "internaldrive"
         case .uninstaller: return "xmark.bin"
         case .startupItems: return "power"
+        case .maintenance: return "wrench.and.screwdriver"
 #endif
         case .system: return "cpu"
+        case .history: return "clock.arrow.circlepath"
+        case .settings: return "gearshape"
         }
     }
 }
@@ -59,6 +77,9 @@ struct ContentView: View {
             List(selection: $selection) {
                 Section {
                     row(.dashboard)
+#if os(macOS)
+                    row(.smartScan)
+#endif
                 }
                 Section("Free up space") {
                     row(.photos)
@@ -74,8 +95,13 @@ struct ContentView: View {
                 Section("Speed") {
 #if os(macOS)
                     row(.startupItems)
+                    row(.maintenance)
 #endif
                     row(.system)
+                }
+                Section {
+                    row(.history)
+                    row(.settings)
                 }
             }
             .navigationTitle("Cleaner")
@@ -103,6 +129,9 @@ struct ContentView: View {
     private var detailView: some View {
         switch selection ?? .dashboard {
         case .dashboard: DashboardView(selection: $selection)
+#if os(macOS)
+        case .smartScan: SmartScanView()
+#endif
         case .photos: PhotosView()
         case .duplicateFiles: DuplicateFilesView()
         case .largeFiles: LargeFilesView()
@@ -112,8 +141,11 @@ struct ContentView: View {
         case .systemData: SystemDataView()
         case .uninstaller: UninstallAppsView()
         case .startupItems: StartupItemsView()
+        case .maintenance: MaintenanceView()
 #endif
         case .system: SystemView()
+        case .history: HistoryView()
+        case .settings: SettingsView()
         }
     }
 }

@@ -15,8 +15,16 @@ struct LargeFilesView: View {
                     title: "Find your biggest files",
                     message: "Large files free the most space with the least work. Pick a folder — old videos, installers, and archives usually top the list."
                 ) {
-                    ScanButton(title: "Choose Folder to Scan", systemImage: "folder.badge.gearshape") {
-                        pickingFolder = true
+                    VStack(spacing: 10) {
+                        ScanButton(title: "Choose Folders to Scan", systemImage: "folder.badge.gearshape") {
+                            pickingFolder = true
+                        }
+#if os(macOS)
+                        Button("Scan Home Folder") {
+                            selected.removeAll()
+                            Task { await scanner.scan(folders: [FileManager.default.homeDirectoryForCurrentUser]) }
+                        }
+#endif
                     }
                 }
             case .scanning:
@@ -40,7 +48,7 @@ struct LargeFilesView: View {
         .toolbar {
             if scanner.phase == .done {
                 ToolbarItem(placement: .automatic) {
-                    Button("Scan Another Folder", systemImage: "folder.badge.gearshape") {
+                    Button("Scan Other Folders", systemImage: "folder.badge.gearshape") {
                         pickingFolder = true
                     }
                 }
@@ -48,11 +56,12 @@ struct LargeFilesView: View {
         }
         .fileImporter(
             isPresented: $pickingFolder,
-            allowedContentTypes: [.folder]
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: true
         ) { result in
-            if case .success(let url) = result {
+            if case .success(let urls) = result, !urls.isEmpty {
                 selected.removeAll()
-                Task { await scanner.scan(folder: url) }
+                Task { await scanner.scan(folders: urls) }
             }
         }
         .confirmationDialog(

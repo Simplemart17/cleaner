@@ -40,23 +40,23 @@ struct StartupItemsView: View {
             }
         }
         .confirmationDialog(
-            "Disable \(itemToDisable?.label ?? "")?",
+            "Remove \(itemToDisable?.label ?? "")?",
             isPresented: Binding(
                 get: { itemToDisable != nil },
                 set: { if !$0 { itemToDisable = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button("Disable and move to Trash", role: .destructive) {
+            Button("Remove and move to Trash", role: .destructive) {
                 if let item = itemToDisable {
-                    Task { await scanner.disable(item) }
+                    Task { await scanner.remove(item) }
                 }
                 itemToDisable = nil
             }
         } message: {
-            Text("The agent stops running at login. Its file moves to the Trash and can be put back to undo this.")
+            Text("The agent stops running at login and its file moves to the Trash. To turn it off without deleting, use the toggle instead.")
         }
-        .alert("Couldn't disable item", isPresented: errorBinding) {
+        .alert("Couldn't change item", isPresented: errorBinding) {
             Button("OK") { scanner.lastError = nil }
         } message: {
             Text(scanner.lastError ?? "")
@@ -83,9 +83,20 @@ struct StartupItemsView: View {
                 }
                 .padding(.vertical, 4)
             }
-            Section {
+            Section("launchd agents & daemons") {
                 ForEach(scanner.items) { item in
                     row(item)
+                }
+            }
+            if !scanner.backgroundItems.isEmpty {
+                Section {
+                    ForEach(scanner.backgroundItems) { item in
+                        backgroundRow(item)
+                    }
+                } header: {
+                    Text("Login & background items (macOS 13+)")
+                } footer: {
+                    Text("Modern apps register here instead of dropping a launchd file. These can't be toggled from an app — open System Settings → General → Login Items to manage them.")
                 }
             }
         }
@@ -96,7 +107,7 @@ struct StartupItemsView: View {
             Circle()
                 .fill(item.isLoaded ? Theme.accent : Color.secondary.opacity(0.3))
                 .frame(width: 9, height: 9)
-                .help(item.isLoaded ? "Loaded" : "Not loaded")
+                .help(item.isLoaded ? "Loaded" : (item.isDisabled ? "Disabled" : "Not loaded"))
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.label)
                 HStack(spacing: 6) {
@@ -113,17 +124,40 @@ struct StartupItemsView: View {
             }
             Spacer()
             if item.isUserRemovable {
-                Button("Disable") {
-                    itemToDisable = item
-                }
-                .buttonStyle(.bordered)
+                // Non-destructive: flip on/off without deleting the plist.
+                Toggle("", isOn: Binding(
+                    get: { !item.isDisabled },
+                    set: { on in Task { await scanner.setEnabled(item, enabled: on) } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
                 .controlSize(.small)
+                .help(item.isDisabled ? "Enable at login" : "Disable at login")
+                Button("Remove") { itemToDisable = item }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
         }
         .contextMenu {
             Button("Reveal in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([item.url])
             }
+        }
+    }
+
+    private func backgroundRow(_ item: BackgroundLoginItem) -> some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(item.enabled ? Theme.accent : Color.secondary.opacity(0.3))
+                .frame(width: 9, height: 9)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).lineLimit(1)
+                Text([item.type, item.developer].compactMap { $0 }.joined(separator: " • "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Text(item.enabled ? "On" : "Off")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }

@@ -40,4 +40,42 @@ enum PerceptualHash {
     static func hammingDistance(_ a: UInt64, _ b: UInt64) -> Int {
         (a ^ b).nonzeroBitCount
     }
+
+    /// Blur score via variance of the Laplacian on a 32×32 gray thumbnail.
+    /// Low values mean few sharp edges (out of focus). Returns nil if the
+    /// image can't be rasterized. Scale-normalized so it's comparable across
+    /// photos. A typical cutoff for "blurry" is ~ < 60.
+    static func sharpness(_ image: CGImage) -> Double? {
+        let side = 32
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        guard let context = CGContext(
+            data: &pixels,
+            width: side, height: side,
+            bitsPerComponent: 8, bytesPerRow: side,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+
+        // Discard blank frames (contrastless) so they aren't called "blurry".
+        guard let lo = pixels.min(), let hi = pixels.max(), hi - lo >= 8 else { return nil }
+
+        var values: [Double] = []
+        values.reserveCapacity((side - 2) * (side - 2))
+        for y in 1..<(side - 1) {
+            for x in 1..<(side - 1) {
+                let center = Int(pixels[y * side + x])
+                let lap = 4 * center
+                    - Int(pixels[(y - 1) * side + x])
+                    - Int(pixels[(y + 1) * side + x])
+                    - Int(pixels[y * side + x - 1])
+                    - Int(pixels[y * side + x + 1])
+                values.append(Double(lap))
+            }
+        }
+        let mean = values.reduce(0, +) / Double(values.count)
+        let variance = values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count)
+        return variance
+    }
 }

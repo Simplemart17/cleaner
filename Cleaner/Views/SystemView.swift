@@ -7,6 +7,8 @@ struct SystemView: View {
     @State private var purging = false
     @State private var purgeMessage: String?
     @State private var sampling = false
+    @State private var processToQuit: ProcessSample?
+    @State private var quitMessage: String?
 
     var body: some View {
         ScrollView {
@@ -145,6 +147,7 @@ struct SystemView: View {
                             .gridColumnAlignment(.trailing)
                         Text("CPU").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                             .gridColumnAlignment(.trailing)
+                        Color.clear.frame(width: 1, height: 1)
                     }
                     Divider()
                     ForEach(processes) { process in
@@ -153,14 +156,51 @@ struct SystemView: View {
                             Text(Format.bytes(process.residentBytes)).monospacedDigit()
                             Text(String(format: "%.1f%%", process.cpuPercent)).monospacedDigit()
                                 .foregroundStyle(process.cpuPercent > 80 ? .orange : .primary)
+                            Button {
+                                processToQuit = process
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Quit \(process.name)")
                         }
                         .font(.callout)
                     }
                 }
-                Text("To quit a heavy app, use its Quit command or Activity Monitor. Anything labeled 'kernel_task' or ending in 'd' is usually the system itself.")
+                Text("Quit asks the app to close (Force Quit if it won't). Cleaner won't quit the system processes that keep your Mac running.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let quitMessage {
+                    Text(quitMessage).font(.caption).foregroundStyle(Theme.accent)
+                }
             }
+        }
+        .confirmationDialog(
+            "Quit \(processToQuit?.name ?? "")?",
+            isPresented: Binding(
+                get: { processToQuit != nil },
+                set: { if !$0 { processToQuit = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let process = processToQuit {
+                Button("Quit") { quit(process, force: false) }
+                Button("Force Quit", role: .destructive) { quit(process, force: true) }
+            }
+        } message: {
+            Text("Quit lets \(processToQuit?.name ?? "the app") save and close. Force Quit ends it immediately — unsaved work is lost.")
+        }
+    }
+
+    private func quit(_ process: ProcessSample, force: Bool) {
+        switch SystemStats.quit(pid: process.pid, name: process.name, force: force) {
+        case .ok:
+            quitMessage = "\(force ? "Force-quit" : "Quit") \(process.name)."
+            processes.removeAll { $0.pid == process.pid }
+        case .protected:
+            quitMessage = "\(process.name) is a core system process — Cleaner won't quit it."
+        case .failed:
+            quitMessage = "Couldn't quit \(process.name) (it may belong to another user or need admin)."
         }
     }
 

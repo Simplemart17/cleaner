@@ -107,6 +107,7 @@ struct PhotosView: View {
 
     private var hasResults: Bool {
         !scanner.exactGroups.isEmpty || !scanner.similarGroups.isEmpty
+            || !scanner.videoGroups.isEmpty || !scanner.blurryPhotos.isEmpty
             || !scanner.screenshots.isEmpty || !scanner.largeVideos.isEmpty
     }
 
@@ -123,6 +124,17 @@ struct PhotosView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
+                        if scanner.pendingRecentlyDeletedBytes > 0 {
+                            Label(
+                                "\(Format.bytes(scanner.pendingRecentlyDeletedBytes)) is waiting in Recently Deleted. Open Photos → Recently Deleted and empty it to actually free that space.",
+                                systemImage: "clock.badge.exclamationmark"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
                         if scanner.unanalyzedCount > 0 {
                             Label(
                                 "\(scanner.unanalyzedCount) photos couldn't be analyzed (originals not downloaded from iCloud).",
@@ -143,6 +155,20 @@ struct PhotosView: View {
                                 title: "Similar photos",
                                 subtitle: "Near-identical shots, like bursts and retakes. Review before deleting.",
                                 groups: scanner.similarGroups
+                            )
+                        }
+                        if !scanner.videoGroups.isEmpty {
+                            groupSection(
+                                title: "Duplicate videos",
+                                subtitle: "Same clip saved more than once (re-downloads, AirDrops). One copy stays unselected.",
+                                groups: scanner.videoGroups
+                            )
+                        }
+                        if !scanner.blurryPhotos.isEmpty {
+                            mediaSection(
+                                title: "Blurry photos",
+                                items: scanner.blurryPhotos,
+                                caption: "Likely out of focus — review before deleting; none are pre-selected."
                             )
                         }
                         if !scanner.screenshots.isEmpty {
@@ -212,9 +238,12 @@ struct PhotosView: View {
         }
     }
 
-    private func mediaSection(title: String, items: [LargeMediaItem]) -> some View {
+    private func mediaSection(title: String, items: [LargeMediaItem], caption: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             let total = items.map(\.bytes).reduce(0, +)
+            if let caption {
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+            }
             sectionHeader(
                 title: title,
                 subtitle: total > 0 ? "\(items.count) items • \(Format.bytes(total))" : "\(items.count) items",

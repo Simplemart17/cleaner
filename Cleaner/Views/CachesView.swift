@@ -74,7 +74,7 @@ struct CachesView: View {
 
     private var results: some View {
         let grouped = Dictionary(grouping: scanner.entries, by: \.category)
-        let categoryOrder = ["Trash", "Device backups", "Xcode", "App caches", "Logs"]
+        let categoryOrder = ["Trash", "Device backups", "Developer", "Xcode", "App caches", "Logs"]
         return List {
             Section {
                 HStack {

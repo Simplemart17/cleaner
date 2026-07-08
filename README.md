@@ -6,17 +6,22 @@ One shared codebase, two targets:
 
 | | iPhone / iPad | Mac |
 |---|---|---|
-| Storage overview + recommendations | ✅ | ✅ |
-| Duplicate & similar photos (perceptual hash), screenshots, large videos | ✅ | ✅ |
-| Duplicate files by content (SHA-256, any folder) | ✅ | ✅ |
+| Storage overview + **where-did-my-space-go** category breakdown | ✅ | ✅ |
+| **Smart Scan** — one click runs every safe cleaner, one combined total | — | ✅ |
+| Duplicate & similar photos, **duplicate videos**, **blurry-photo detection**, screenshots, large videos | ✅ | ✅ |
+| Duplicate files by content (SHA-256), **across multiple folders / whole home** | ✅ | ✅ |
 | Large-file finder | ✅ | ✅ |
 | Storage Map — zoomable treemap of any folder, every file drawn to scale | — | ✅ |
 | Caches, logs, Xcode junk, old device backups, Trash | — | ✅ |
 | System Data breakdown — TM local snapshots, container/Electron caches, temp, unified logs, VM images | — | ✅ |
 | App uninstaller — removes an app plus every remnant (containers, prefs, caches, launch items, receipts) | — | ✅ |
-| Startup items audit (launch agents/daemons) + disable | — | ✅ |
-| Live memory pressure, swap, CPU load, heaviest processes | — | ✅ |
+| Developer caches (npm, Gradle, Maven, cargo, Go, CocoaPods, Homebrew…) | — | ✅ |
+| Startup items — launchd agents/daemons **+ modern SMAppService/BTM login items**, non-destructive enable/disable | — | ✅ |
+| **Maintenance** — flush DNS, rebuild Launch Services, reindex Spotlight, run periodic scripts | — | ✅ |
+| Live memory pressure, swap, CPU load, heaviest processes, **quit/force-quit a process** | — | ✅ |
 | Free inactive memory (`purge`, asks for admin password) | — | ✅ |
+| **Protected-items ignore list** every cleaner respects | ✅ | ✅ |
+| **Persisted cleanup history with one-click Put Back (undo)** | ✅ | ✅ |
 | Session-wide "Reclaimed" ticker | ✅ | ✅ |
 
 ## Building

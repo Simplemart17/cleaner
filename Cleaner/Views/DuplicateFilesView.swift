@@ -14,10 +14,15 @@ struct DuplicateFilesView: View {
                 EmptyState(
                     icon: "doc.on.doc",
                     title: "Find duplicate files",
-                    message: "Pick a folder and Cleaner compares file contents byte for byte — names don't matter. Works on Documents, Downloads, iCloud Drive, or a whole home folder."
+                    message: "Pick one or more folders and Cleaner compares file contents byte for byte — names don't matter. Selecting several folders finds duplicates that live across them."
                 ) {
-                    ScanButton(title: "Choose Folder to Scan", systemImage: "folder.badge.gearshape") {
-                        pickingFolder = true
+                    VStack(spacing: 10) {
+                        ScanButton(title: "Choose Folders to Scan", systemImage: "folder.badge.gearshape") {
+                            pickingFolder = true
+                        }
+#if os(macOS)
+                        Button("Scan Home Folder") { scanHome() }
+#endif
                     }
                 }
             case .scanning:
@@ -41,7 +46,7 @@ struct DuplicateFilesView: View {
         .toolbar {
             if scanner.phase == .done {
                 ToolbarItem(placement: .automatic) {
-                    Button("Scan Another Folder", systemImage: "folder.badge.gearshape") {
+                    Button("Scan Other Folders", systemImage: "folder.badge.gearshape") {
                         pickingFolder = true
                     }
                 }
@@ -49,11 +54,12 @@ struct DuplicateFilesView: View {
         }
         .fileImporter(
             isPresented: $pickingFolder,
-            allowedContentTypes: [.folder]
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: true
         ) { result in
-            if case .success(let url) = result {
+            if case .success(let urls) = result, !urls.isEmpty {
                 selected.removeAll()
-                Task { await scanner.scan(folder: url) }
+                Task { await scanner.scan(folders: urls) }
             }
         }
         .confirmationDialog(
@@ -80,6 +86,13 @@ struct DuplicateFilesView: View {
             set: { if !$0 { scanner.lastError = nil } }
         )
     }
+
+#if os(macOS)
+    private func scanHome() {
+        selected.removeAll()
+        Task { await scanner.scan(folders: [FileManager.default.homeDirectoryForCurrentUser]) }
+    }
+#endif
 
     private var results: some View {
         Group {
