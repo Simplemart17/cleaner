@@ -23,6 +23,11 @@ final class StorageCategoryScanner {
     var used: Int64 = 0
     var scanning = false
     var progressText = ""
+#if os(macOS)
+    /// Without Full Disk Access, protected folders read as 0 and get folded
+    /// into "System & other" — the breakdown then looks complete but isn't.
+    var fullDiskAccess = true
+#endif
 #if os(iOS)
     var offloadedFraction: Double = 0
 #endif
@@ -44,6 +49,7 @@ final class StorageCategoryScanner {
         used = snapshot?.used ?? 0
 
 #if os(macOS)
+        fullDiskAccess = FullDiskAccess.granted()
         let measured = await Task.detached(priority: .userInitiated) {
             Self.measureMac(cancel: cancel)
         }.value

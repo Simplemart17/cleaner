@@ -106,7 +106,12 @@ final class CleanupHistory {
 
     private func save() {
         guard let data = try? JSONEncoder.iso.encode(records) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let url = fileURL
+        // Keep the JSON encode on the main actor (records is main-actor
+        // state) but push the disk write off it.
+        Task.detached(priority: .utility) {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }
 

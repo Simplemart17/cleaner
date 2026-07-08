@@ -5,6 +5,7 @@ import SwiftUI
 struct HistoryView: View {
     var history = CleanupHistory.shared
     @State private var confirmingClear = false
+    @State private var undoMessage: String?
 
     var body: some View {
         Group {
@@ -23,6 +24,10 @@ struct HistoryView: View {
                             Spacer()
                             Button("Clear History", role: .destructive) { confirmingClear = true }
                                 .font(.caption)
+                        }
+                        if let undoMessage {
+                            Label(undoMessage, systemImage: "arrow.uturn.backward.circle")
+                                .font(.caption).foregroundStyle(Theme.accent)
                         }
                     }
                     ForEach(history.records) { record in
@@ -49,12 +54,15 @@ struct HistoryView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Text(Format.bytes(record.freedBytes))
+            Text(record.freedBytes > 0 ? Format.bytes(record.freedBytes) : "—")
                 .font(.subheadline.weight(.medium)).monospacedDigit()
+                .foregroundStyle(record.freedBytes > 0 ? .primary : .secondary)
             if record.isUndoable {
                 Button("Put Back") {
                     let restored = history.undo(record)
-                    if restored == 0 { /* nothing to restore; silently no-op */ }
+                    undoMessage = restored > 0
+                        ? "Restored \(restored) item\(restored == 1 ? "" : "s")."
+                        : "Nothing to put back — those items are no longer in the Trash."
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

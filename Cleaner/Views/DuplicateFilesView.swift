@@ -6,6 +6,9 @@ struct DuplicateFilesView: View {
     @State private var pickingFolder = false
     @State private var selected = Set<URL>()
     @State private var confirmingDelete = false
+#if os(macOS)
+    @State private var fullDiskAccess = true
+#endif
 
     var body: some View {
         Group {
@@ -43,6 +46,9 @@ struct DuplicateFilesView: View {
             }
         }
         .navigationTitle("Duplicate Files")
+#if os(macOS)
+        .task { fullDiskAccess = FullDiskAccess.granted() }
+#endif
         .toolbar {
             if scanner.phase == .done {
                 ToolbarItem(placement: .automatic) {
@@ -97,13 +103,25 @@ struct DuplicateFilesView: View {
     private var results: some View {
         Group {
             if scanner.duplicateGroups.isEmpty {
-                EmptyState(
-                    icon: "checkmark.seal",
-                    title: "No duplicates in \(scanner.folderName ?? "this folder")",
-                    message: "Checked \(scanner.filesSeen) files (\(Format.bytes(scanner.bytesSeen))). Every file's content is unique."
-                )
+                VStack(spacing: 16) {
+                    EmptyState(
+                        icon: "checkmark.seal",
+                        title: "No duplicates in \(scanner.folderName ?? "this folder")",
+                        message: "Checked \(scanner.filesSeen) files (\(Format.bytes(scanner.bytesSeen))). Every file's content is unique."
+                    )
+#if os(macOS)
+                    if !fullDiskAccess {
+                        FullDiskAccessBanner().frame(maxWidth: 520)
+                    }
+#endif
+                }
             } else {
                 List {
+#if os(macOS)
+                    if !fullDiskAccess {
+                        Section { FullDiskAccessBanner() }
+                    }
+#endif
                     Section {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {

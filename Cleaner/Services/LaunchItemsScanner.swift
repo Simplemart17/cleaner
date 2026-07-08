@@ -101,7 +101,10 @@ final class LaunchItemsScanner {
         let uid = getuid()
         let path = item.url.path
         let label = item.label
-        await Task.detached(priority: .userInitiated) {
+        // Re-read launchd's actual state afterward instead of assuming the
+        // command worked — a failed toggle must not show the wrong switch.
+        let truth = await Task.detached(priority: .userInitiated) {
+            () -> (disabled: Bool, loaded: Bool) in
             if enabled {
                 _ = Self.runLaunchctl(["enable", "gui/\(uid)/\(label)"])
                 _ = Self.runLaunchctl(["bootstrap", "gui/\(uid)", path])
@@ -109,10 +112,15 @@ final class LaunchItemsScanner {
                 _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
                 _ = Self.runLaunchctl(["disable", "gui/\(uid)/\(label)"])
             }
+            return (Self.disabledLaunchdLabels().contains(label),
+                    Self.loadedLaunchdLabels().contains(label))
         }.value
         if let index = items.firstIndex(where: { $0.id == item.id }) {
-            items[index].isDisabled = !enabled
-            items[index].isLoaded = enabled
+            items[index].isDisabled = truth.disabled
+            items[index].isLoaded = truth.loaded
+        }
+        if truth.disabled == enabled {
+            lastError = "Couldn't \(enabled ? "enable" : "disable") \(label). It may be managed by the system."
         }
     }
 
@@ -120,22 +128,20 @@ final class LaunchItemsScanner {
     /// longer starts at login. The plist can be restored from the Trash.
     func remove(_ item: LaunchItem) async {
         guard item.isUserRemovable else { return }
-        let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+        let result = await Task.detached(priority: .userInitiated) {
+            () -> (ok: Bool, trashedPath: String?) in
             _ = Self.runLaunchctl(["bootout", "gui/\(getuid())", item.url.path])
-            do {
-                let outcome = TrashService.trash(item.url)
-                if outcome.ok { return .success(()) }
-                return .failure(CocoaError(.fileWriteNoPermission))
-            }
+            let outcome = TrashService.trash(item.url)
+            return (outcome.ok, outcome.trashedURL?.path)
         }.value
-        switch result {
-        case .success:
+        if result.ok {
             CleanupHistory.shared.record(
                 tool: "Startup Items", summary: "Disabled and removed \(item.label)",
-                freed: 0, items: [HistoryItem(originalPath: item.url.path, trashedPath: nil, permanent: false)]
+                freed: 0,
+                items: [HistoryItem(originalPath: item.url.path, trashedPath: result.trashedPath, permanent: false)]
             )
             items.removeAll { $0.id == item.id }
-        case .failure:
+        } else {
             lastError = "Could not remove \(item.label)."
         }
     }

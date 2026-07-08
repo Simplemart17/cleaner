@@ -345,8 +345,10 @@ struct PhotosView: View {
         var assets: [PHAsset] = []
         let all = scanner.exactGroups.flatMap(\.assets)
             + scanner.similarGroups.flatMap(\.assets)
+            + scanner.videoGroups.flatMap(\.assets)
             + scanner.screenshots.map(\.asset)
             + scanner.largeVideos.map(\.asset)
+            + scanner.blurryPhotos.map(\.asset)
         for asset in all where selected.contains(asset.localIdentifier) {
             if seen.insert(asset.localIdentifier).inserted {
                 assets.append(asset)
@@ -362,17 +364,18 @@ struct PhotosView: View {
 
     private func deleteSelected() {
         // Defense in depth: never let a stale selection erase every copy in
-        // an exact-duplicate group.
+        // an exact-duplicate group (photo OR video — video groups are exact).
         var toDelete = selected
-        for group in scanner.exactGroups
+        for group in scanner.exactGroups + scanner.videoGroups
         where group.assets.allSatisfy({ toDelete.contains($0.localIdentifier) }) {
             toDelete.remove(bestAsset(in: group))
         }
         let assets = selectedAssets.filter { toDelete.contains($0.localIdentifier) }
-        let bytes = assets.reduce(Int64(0)) { $0 + scanner.bytes(for: $1.localIdentifier) }
         Task {
+            // No CleanupLedger credit: the items only go to Recently Deleted,
+            // so space isn't freed yet. PhotoScanner tracks it as pending and
+            // the results banner tells the user to empty Recently Deleted.
             if await scanner.delete(assets: assets) {
-                CleanupLedger.shared.record(freed: bytes)
                 selected.removeAll()
             }
         }

@@ -20,11 +20,14 @@ struct SmartScanView: View {
         cacheScanner.entries.filter { includeTrash || !$0.permanentDelete }
     }
     private var systemItems: [SystemDataEntry] {
+        // Only app-managed caches that apps rebuild on demand. Deliberately
+        // EXCLUDES var/folders "Temporary files": clearing those under a
+        // running app can drop live sockets/lockfiles, so they stay a
+        // reviewed, manual action in the System Data section.
         systemData.entries.filter {
             $0.cleanable && (
                 $0.category == "App container caches"
                     || $0.category == "App Support caches"
-                    || $0.category == "Temporary files"
             )
         }
     }

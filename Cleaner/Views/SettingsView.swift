@@ -7,13 +7,16 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     var exclusions = Exclusions.shared
     @State private var pickingItem = false
+#if os(macOS)
+    @State private var fullDiskAccess = true
+#endif
 
     var body: some View {
         List {
 #if os(macOS)
             Section {
                 permissionRow(
-                    granted: FullDiskAccess.granted(),
+                    granted: fullDiskAccess,
                     title: "Full Disk Access",
                     detail: "Needed to measure the Trash, device backups, Mail, and Messages.",
                     action: { FullDiskAccess.openSettings() }
@@ -52,6 +55,9 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+#if os(macOS)
+        .task { fullDiskAccess = FullDiskAccess.granted() }
+#endif
         .fileImporter(
             isPresented: $pickingItem,
             allowedContentTypes: [.item, .folder],

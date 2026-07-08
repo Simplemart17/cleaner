@@ -55,6 +55,13 @@ struct StorageBreakdownCard: View {
                             }
                         }
                     }
+#if os(macOS)
+                    if !scanner.fullDiskAccess {
+                        FullDiskAccessBanner()
+                    }
+                    Text("\"System & other\" also holds macOS itself and anything not broken out above.")
+                        .font(.caption2).foregroundStyle(.tertiary)
+#endif
 #if os(iOS)
                     if scanner.offloadedFraction > 0.01 {
                         Text("\(Format.percent(scanner.offloadedFraction)) of your photos are optimized to iCloud — their full size lives in the cloud, not on the device.")

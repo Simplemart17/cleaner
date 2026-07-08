@@ -220,10 +220,12 @@ final class PhotoScanner {
             let removedIDs = Set(assets.map(\.localIdentifier))
             prune(removedIDs: removedIDs)
             pendingRecentlyDeletedBytes += bytes
+            // freed: 0 — the space isn't reclaimed until Recently Deleted is
+            // emptied, so it must not inflate the honest History total.
             CleanupHistory.shared.record(
                 tool: "Photos",
-                summary: "Sent \(assets.count) items to Recently Deleted",
-                freed: bytes,
+                summary: "Sent \(assets.count) items (\(Format.bytes(bytes))) to Recently Deleted",
+                freed: 0,
                 items: assets.map {
                     HistoryItem(originalPath: $0.localIdentifier, trashedPath: nil, permanent: false)
                 }
