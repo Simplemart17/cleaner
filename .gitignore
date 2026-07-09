@@ -3,6 +3,7 @@ Cleaner.xcodeproj/
 
 # Build artifacts
 .build/
+.build-release/
 DerivedData/
 
 # Xcode user state
