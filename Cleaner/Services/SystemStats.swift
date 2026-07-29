@@ -136,20 +136,9 @@ enum SystemStats {
     /// Samples the heaviest processes by resident memory using `ps`, the same
     /// data Activity Monitor shows. Requires a non-sandboxed build.
     static func topProcesses(limit: Int = 15) -> [ProcessSample] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-Acmo", "pid=,rss=,%cpu=,comm="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return []
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard let output = String(data: data, encoding: .utf8) else { return [] }
+        let result = Shell.run("/bin/ps", ["-Acmo", "pid=,rss=,%cpu=,comm="], timeout: 20)
+        guard result.ok else { return [] }
+        let output = result.stdout
 
         var samples: [ProcessSample] = []
         for line in output.split(separator: "\n") {

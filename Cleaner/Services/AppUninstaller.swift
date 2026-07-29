@@ -409,7 +409,7 @@ final class AppUninstaller {
             for remnant in adminRemnants {
                 commands.append("rm -rf \(AdminShell.quote(remnant.url.path))")
             }
-            if AdminShell.run(commands.joined(separator: "; ")) {
+            if AdminShell.run(commands.joined(separator: "; ")).ok {
                 // rm -rf can exit 0 while leaving a locked path behind — only
                 // credit remnants that are actually gone, and report the rest.
                 for remnant in adminRemnants {
@@ -441,7 +441,7 @@ final class AppUninstaller {
             // Root-owned installs can't be trashed; tightly-scoped admin rm.
             if app.url.path.hasPrefix("/Applications/"),
                app.url.pathExtension == "app",
-               AdminShell.run("rm -rf \(AdminShell.quote(app.url.path))") {
+               AdminShell.run("rm -rf \(AdminShell.quote(app.url.path))").ok {
                 outcome.freed += app.bundleBytes
                 outcome.removedApp = true
             } else {
@@ -453,18 +453,7 @@ final class AppUninstaller {
 
     @discardableResult
     nonisolated private static func runProcess(_ tool: String, _ arguments: [String]) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        Shell.run(tool, arguments, timeout: 60).ok
     }
 }
 #endif

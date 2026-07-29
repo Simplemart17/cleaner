@@ -185,16 +185,7 @@ final class LaunchItemsScanner {
     }
 
     nonisolated private static func runLaunchctl(_ arguments: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        do { try process.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(data: data, encoding: .utf8)
+        Shell.run("/bin/launchctl", arguments, timeout: 30).stdout
     }
 
     // MARK: - BTM (modern login items)

@@ -404,24 +404,12 @@ final class SystemDataScanner {
     }
 
     nonisolated private static func run(_ tool: String, _ arguments: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(data: data, encoding: .utf8)
+        let result = Shell.run(tool, arguments, timeout: 60)
+        return result.ok ? result.stdout : nil
     }
 
     nonisolated private static func runAsAdmin(_ command: String) -> Bool {
-        AdminShell.run(command)
+        AdminShell.run(command).ok
     }
 }
 #endif

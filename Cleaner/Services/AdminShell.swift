@@ -11,23 +11,25 @@ enum AdminShell {
         "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    static func run(_ command: String) -> Bool {
+    /// Returns the full result so callers can show the real failure reason
+    /// instead of a generic "failed".
+    @discardableResult
+    static func run(_ command: String) -> Shell.Result {
         let escaped = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(escaped)\" with administrator privileges"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return false
+        // No timeout: this blocks on the user typing a password.
+        var result = Shell.run("/usr/bin/osascript", ["-e", script], timeout: nil)
+
+        // osascript reports a user-cancelled prompt as error -128.
+        if !result.ok, result.stderr.contains("-128") {
+            result = Shell.Result(
+                status: result.status, stdout: result.stdout,
+                stderr: "Cancelled — administrator password not entered."
+            )
         }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        return result
     }
 }
 #endif

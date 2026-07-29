@@ -10,7 +10,7 @@ struct MaintenanceView: View {
                 Card {
                     VStack(alignment: .leading, spacing: 4) {
                         Eyebrow(text: "Maintenance")
-                        Text("Fixes the sluggishness cleaning can't — stale caches macOS won't rebuild on its own. Each runs on demand; most ask for your password.")
+                        Text("Fixes the sluggishness cleaning can't — stale caches macOS won't rebuild on its own. Each runs on demand; those marked Admin ask for your password.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -28,12 +28,12 @@ struct MaintenanceView: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: task.icon)
                     .font(.title3)
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(task.isAvailable ? Theme.accent : Color.secondary)
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(task.title).font(.headline)
-                        if task.needsAdmin {
+                        if task.needsAdmin && task.isAvailable {
                             Text("Admin")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 5).padding(.vertical, 1)
@@ -42,19 +42,40 @@ struct MaintenanceView: View {
                         }
                     }
                     Text(task.detail).font(.caption).foregroundStyle(.secondary)
-                    if let result = task.lastResult {
-                        Text(result)
+                    if let reason = task.unavailableReason {
+                        Label(reason, systemImage: "slash.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if task.running, let expectation = task.expectation {
+                        Text(expectation)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    switch task.outcome {
+                    case .success(let message):
+                        Label(message, systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(result == "Done." ? Theme.accent : .orange)
+                            .foregroundStyle(Theme.accent)
+                    case .failure(let message):
+                        // The tool's own words, not a generic "Failed."
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    case nil:
+                        EmptyView()
                     }
                 }
                 Spacer()
-                Button(task.running ? "Running…" : "Run") {
-                    Task { await service.run(task) }
+                if task.running {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Run") {
+                        Task { await service.run(task) }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!task.isAvailable)
                 }
-                .buttonStyle(.bordered)
-                .disabled(task.running)
             }
+            .opacity(task.isAvailable ? 1 : 0.6)
         }
     }
 }
