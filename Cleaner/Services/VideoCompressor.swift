@@ -72,29 +72,37 @@ final class VideoCompressor {
         outcomes = []
         lastError = nil
         progress = 0
+        var skipped = 0
 
         for (index, item) in items.enumerated() {
             if cancelFlag { break }
             statusText = "Compressing \(index + 1) of \(items.count)…"
             let originalBytes = knownBytes(item.asset.localIdentifier)
             do {
-                let newBytes = try await compressOne(
-                    asset: item.asset, quality: quality, replaceOriginal: replaceOriginal
+                let result = try await compressOne(
+                    asset: item.asset, quality: quality,
+                    replaceOriginal: replaceOriginal, originalBytes: originalBytes
                 )
                 outcomes.append(Outcome(
                     originalBytes: originalBytes,
-                    newBytes: newBytes,
-                    deletedOriginal: replaceOriginal
+                    newBytes: result.newBytes,
+                    deletedOriginal: result.deletedOriginal
                 ))
+                skipped += (result.deletedOriginal || !replaceOriginal) ? 0 : 1
+            } catch CompressionError.notSmaller {
+                skipped += 1
             } catch {
                 lastError = error.localizedDescription
             }
             progress = Double(index + 1) / Double(items.count)
         }
 
+        let skippedNote = skipped > 0
+            ? " \(skipped) already-efficient video\(skipped == 1 ? " was" : "s were") left as-is."
+            : ""
         if !outcomes.isEmpty {
             let saved = totalSaved
-            statusText = "Saved \(Format.bytes(saved)) across \(outcomes.count) video\(outcomes.count == 1 ? "" : "s")."
+            statusText = "Saved \(Format.bytes(saved)) across \(outcomes.count) video\(outcomes.count == 1 ? "" : "s").\(skippedNote)"
             // Compression frees space only once the originals leave Recently
             // Deleted, so it's recorded as pending, not as reclaimed.
             CleanupHistory.shared.record(
@@ -104,7 +112,9 @@ final class VideoCompressor {
                 items: []
             )
         } else if lastError == nil {
-            statusText = "Nothing was compressed."
+            statusText = skipped > 0
+                ? "Nothing to do —\(skippedNote.isEmpty ? " these videos are already efficiently encoded." : skippedNote)"
+                : "Nothing was compressed."
         } else {
             statusText = ""
         }
@@ -115,6 +125,7 @@ final class VideoCompressor {
         case noExportSession
         case exportFailed(String)
         case saveFailed(String)
+        case notSmaller
 
         var errorDescription: String? {
             switch self {
@@ -122,13 +133,15 @@ final class VideoCompressor {
                 return "This video can't be re-encoded (its original may still be in iCloud)."
             case .exportFailed(let reason): return "Compression failed: \(reason)"
             case .saveFailed(let reason): return "Couldn't save the compressed video: \(reason)"
+            case .notSmaller:
+                return "Already efficiently encoded — re-encoding would make it bigger, so it was left alone."
             }
         }
     }
 
     private func compressOne(
-        asset: PHAsset, quality: Quality, replaceOriginal: Bool
-    ) async throws -> Int64 {
+        asset: PHAsset, quality: Quality, replaceOriginal: Bool, originalBytes: Int64
+    ) async throws -> (newBytes: Int64, deletedOriginal: Bool) {
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .highQualityFormat
@@ -174,6 +187,14 @@ final class VideoCompressor {
         let newBytes = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size]
             as? NSNumber)??.int64Value ?? 0
 
+        // Re-encoding an already-efficient video can produce a LARGER file.
+        // Replacing the original would then cost space and quality, so bail
+        // out and leave the library untouched.
+        guard newBytes > 0, originalBytes == 0 || newBytes < originalBytes else {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw CompressionError.notSmaller
+        }
+
         // Write the replacement into the library first…
         do {
             try await PHPhotoLibrary.shared().performChanges {
@@ -188,12 +209,19 @@ final class VideoCompressor {
         }
         try? FileManager.default.removeItem(at: outputURL)
 
-        // …and only then retire the original.
+        // …and only then retire the original. If this fails the user now has
+        // both copies, so report it rather than claiming space was saved.
+        var deleted = false
         if replaceOriginal {
-            try? await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+                }
+                deleted = true
+            } catch {
+                lastError = "Compressed copy saved, but the original couldn't be removed — both are now in your library."
             }
         }
-        return newBytes
+        return (newBytes, deleted)
     }
 }

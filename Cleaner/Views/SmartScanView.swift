@@ -17,7 +17,16 @@ struct SmartScanView: View {
     /// Only genuinely safe, auto-rebuildable targets — never photos, files,
     /// snapshots, or anything requiring judgement.
     private var cacheItems: [CacheEntry] {
-        cacheScanner.entries.filter { includeTrash || !$0.permanentDelete }
+        // Only content that regenerates on its own. Device backups and Xcode
+        // archives live in cache locations but are irreplaceable, so they're
+        // never part of a one-click clean.
+        cacheScanner.entries.filter { $0.autoCleanSafe || (includeTrash && $0.permanentDelete) }
+    }
+
+    /// Items deliberately left out of the one-click clean, so the user can
+    /// see they exist rather than wonder why the total looks small.
+    private var withheldItems: [CacheEntry] {
+        cacheScanner.entries.filter { !$0.autoCleanSafe && !$0.permanentDelete }
     }
     private var systemItems: [SystemDataEntry] {
         // Only app-managed caches that apps rebuild on demand. Deliberately
@@ -101,8 +110,17 @@ struct SmartScanView: View {
                         }
                     }
                 }
-                sourceCard("App & system caches", cacheScanner.entries.filter { !$0.permanentDelete }.count, cacheItems.map(\.bytes).reduce(0,+))
-                sourceCard("System data (containers, temp)", systemItems.count, systemItems.map(\.bytes).reduce(0,+))
+                sourceCard("App & system caches", cacheItems.filter { !$0.permanentDelete }.count, cacheItems.filter { !$0.permanentDelete }.map(\.bytes).reduce(0,+))
+                sourceCard("System data (app containers)", systemItems.count, systemItems.map(\.bytes).reduce(0,+))
+                if !withheldItems.isEmpty {
+                    Card {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Eyebrow(text: "Left alone on purpose")
+                            Text("\(Format.bytes(withheldItems.map(\.bytes).reduce(0, +))) in \(withheldItems.count) item\(withheldItems.count == 1 ? "" : "s") — device backups and Xcode archives can't be regenerated, so Smart Scan never removes them. Open Caches & Junk to review them yourself.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Text("For photos, files, large files, and app uninstalls, use their dedicated sections — those need your review and aren't touched here.")
                     .font(.caption).foregroundStyle(.tertiary)
                     .padding(.horizontal, 4)

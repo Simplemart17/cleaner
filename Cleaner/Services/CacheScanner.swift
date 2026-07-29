@@ -9,6 +9,11 @@ struct CacheEntry: Identifiable {
     let category: String
     /// Entries like the Trash are deleted permanently instead of trashed.
     let permanentDelete: Bool
+    /// Safe to remove without the user inspecting it first — i.e. the content
+    /// regenerates on its own. Device backups and Xcode archives are NOT
+    /// safe: they're irreplaceable, so one-click and scheduled cleaning must
+    /// leave them alone even though they are technically "caches" by location.
+    let autoCleanSafe: Bool
     var id: URL { url }
 }
 
@@ -37,12 +42,14 @@ final class CacheScanner {
         let home = FileManager.default.homeDirectoryForCurrentUser
 
         // Locations whose *children* are listed individually.
-        let expandable: [(url: URL, category: String)] = [
-            (home.appending(path: "Library/Caches"), "App caches"),
-            (home.appending(path: "Library/Logs"), "Logs"),
-            (home.appending(path: "Library/Developer/Xcode/DerivedData"), "Xcode"),
-            (home.appending(path: "Library/Developer/CoreSimulator/Caches"), "Xcode"),
-            (home.appending(path: "Library/Application Support/MobileSync/Backup"), "Device backups"),
+        let expandable: [(url: URL, category: String, autoSafe: Bool)] = [
+            (home.appending(path: "Library/Caches"), "App caches", true),
+            (home.appending(path: "Library/Logs"), "Logs", true),
+            (home.appending(path: "Library/Developer/Xcode/DerivedData"), "Xcode", true),
+            (home.appending(path: "Library/Developer/CoreSimulator/Caches"), "Xcode", true),
+            // Your iPhone/iPad backups — irreplaceable if the device is lost.
+            // Listed so you can remove them deliberately, never automatically.
+            (home.appending(path: "Library/Application Support/MobileSync/Backup"), "Device backups", false),
         ]
         // Developer package-manager caches — safely regenerable, often many
         // GB, and outside ~/Library/Caches so nothing else finds them.
@@ -60,13 +67,16 @@ final class CacheScanner {
             (".pub-cache", "Dart pub"),
         ]
         // Locations measured as a single entry.
-        var singles: [(url: URL, category: String, permanent: Bool)] = [
-            (home.appending(path: ".Trash"), "Trash", true),
-            (home.appending(path: "Library/Developer/Xcode/iOS DeviceSupport"), "Xcode", false),
-            (home.appending(path: "Library/Developer/Xcode/Archives"), "Xcode", false),
+        var singles: [(url: URL, category: String, permanent: Bool, autoSafe: Bool)] = [
+            // Emptying the Trash is permanent, so never automatic.
+            (home.appending(path: ".Trash"), "Trash", true, false),
+            (home.appending(path: "Library/Developer/Xcode/iOS DeviceSupport"), "Xcode", false, true),
+            // Archives hold shipped builds and the dSYMs needed to symbolicate
+            // crash reports from released versions — not regenerable.
+            (home.appending(path: "Library/Developer/Xcode/Archives"), "Xcode", false, false),
         ]
         for dev in devCaches {
-            singles.append((home.appending(path: dev.path), "Developer", false))
+            singles.append((home.appending(path: dev.path), "Developer", false, true))
         }
         let devDisplayNames = Dictionary(uniqueKeysWithValues:
             devCaches.map { (home.appending(path: $0.path).path, $0.name) })
@@ -89,7 +99,8 @@ final class CacheScanner {
                         name: child.lastPathComponent,
                         bytes: size,
                         category: location.category,
-                        permanentDelete: false
+                        permanentDelete: false,
+                        autoCleanSafe: location.autoSafe
                     ))
                 }
             }
@@ -110,7 +121,8 @@ final class CacheScanner {
                     name: name,
                     bytes: size,
                     category: single.category,
-                    permanentDelete: single.permanent
+                    permanentDelete: single.permanent,
+                    autoCleanSafe: single.autoSafe
                 ))
             }
             return results.sorted { $0.bytes > $1.bytes }

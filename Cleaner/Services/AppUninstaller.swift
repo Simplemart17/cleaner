@@ -298,9 +298,10 @@ final class AppUninstaller {
                 ?? child.deletingPathExtension().lastPathComponent
             let program = (plist["Program"] as? String)
                 ?? (plist["ProgramArguments"] as? [String])?.first
-            // Only flag when the executable is genuinely missing — that's
-            // unambiguous, unlike guessing from the label alone.
-            guard let program, !program.isEmpty,
+            // Only flag when the executable is genuinely missing. The path
+            // must be absolute to conclude anything: a bare command name is
+            // resolved elsewhere, so its absence from disk proves nothing.
+            guard let program, program.hasPrefix("/"),
                   !fm.fileExists(atPath: program),
                   !label.hasPrefix("com.apple.") else { continue }
             results.append(OrphanCandidate(

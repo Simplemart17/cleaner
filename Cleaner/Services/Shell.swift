@@ -71,29 +71,42 @@ enum Shell {
             }
         }
 
+        // Wait on a semaphore the termination handler signals, rather than
+        // polling: a long timeout (disk verification allows 15 minutes) would
+        // otherwise spin a thread from the cooperative pool for the duration.
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
         if let timeout {
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning && Date() < deadline {
-                usleep(50_000)
-            }
-            if process.isRunning {
+            if exited.wait(timeout: .now() + timeout) == .timedOut {
                 process.terminate()
-                // Give it a moment to die, then stop waiting on the readers.
+                // Give it a moment to die and the readers to finish, then
+                // report whatever was captured before the cutoff.
+                _ = exited.wait(timeout: .now() + 3)
                 _ = group.wait(timeout: .now() + 3)
+                lock.lock()
+                let partial = String(data: errData, encoding: .utf8) ?? ""
+                let partialOut = String(data: outData, encoding: .utf8) ?? ""
+                lock.unlock()
                 return Result(
-                    status: -2, stdout: "",
-                    stderr: "Timed out after \(Int(timeout)) seconds."
+                    status: -2,
+                    stdout: partialOut,
+                    stderr: partial.isEmpty
+                        ? "Timed out after \(Int(timeout)) seconds."
+                        : "Timed out after \(Int(timeout)) seconds. \(partial)"
                 )
             }
+        } else {
+            exited.wait()
         }
 
         process.waitUntilExit()
         _ = group.wait(timeout: .now() + 10)
-        return Result(
-            status: process.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
-        )
+        lock.lock()
+        let out = String(data: outData, encoding: .utf8) ?? ""
+        let err = String(data: errData, encoding: .utf8) ?? ""
+        lock.unlock()
+        return Result(status: process.terminationStatus, stdout: out, stderr: err)
     }
 
     /// Runs a shell command line through `/bin/sh -c`.

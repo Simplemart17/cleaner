@@ -91,7 +91,9 @@ struct CleanerApp: App {
         await cacheScanner.scan()
         await systemData.scan()
 
-        let safeCaches = cacheScanner.entries.filter { !$0.permanentDelete }
+        // Strictly regenerable content only. Nothing irreplaceable (device
+        // backups, Xcode archives) may be removed with no one watching.
+        let safeCaches = cacheScanner.entries.filter { $0.autoCleanSafe }
         let safeSystem = systemData.entries.filter {
             $0.cleanable && ($0.category == "App container caches" || $0.category == "App Support caches")
         }

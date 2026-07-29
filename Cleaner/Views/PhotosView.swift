@@ -5,8 +5,10 @@ struct PhotosView: View {
     @Environment(PhotoScanner.self) private var scanner
     @State private var selected = Set<String>()
     @State private var confirmingDelete = false
-    /// Non-nil while the compression sheet is open.
-    @State private var compressTargets: [LargeMediaItem]?
+    /// Non-nil while the compression sheet is open. Holds a stable identity:
+    /// minting a new one inside the sheet binding would change the item's id
+    /// on every body evaluation and make SwiftUI re-present the sheet.
+    @State private var compressRequest: CompressionRequest?
 
     /// Large videos the user has ticked, if any.
     private var selectedLargeVideos: [LargeMediaItem] {
@@ -86,16 +88,13 @@ struct PhotosView: View {
         } message: {
             Text(scanner.lastError ?? "")
         }
-        .sheet(item: Binding(
-            get: { compressTargets.map { CompressionRequest(items: $0) } },
-            set: { if $0 == nil { compressTargets = nil } }
-        )) { request in
+        .sheet(item: $compressRequest) { request in
             CompressVideosSheet(items: request.items, scanner: scanner)
         }
     }
 
     /// Wrapper so an array can drive `.sheet(item:)`.
-    private struct CompressionRequest: Identifiable {
+    struct CompressionRequest: Identifiable {
         let id = UUID()
         let items: [LargeMediaItem]
     }
@@ -203,9 +202,11 @@ struct PhotosView: View {
                                 caption: "Compress these to keep the memory and reclaim most of the space."
                             )
                             Button {
-                                compressTargets = selectedLargeVideos.isEmpty
-                                    ? scanner.largeVideos
-                                    : selectedLargeVideos
+                                compressRequest = CompressionRequest(
+                                    items: selectedLargeVideos.isEmpty
+                                        ? scanner.largeVideos
+                                        : selectedLargeVideos
+                                )
                             } label: {
                                 Label(
                                     selectedLargeVideos.isEmpty
