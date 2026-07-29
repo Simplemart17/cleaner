@@ -10,7 +10,7 @@ struct SettingsView: View {
     @State private var pickingItem = false
 #if os(macOS)
     @State private var fullDiskAccess = true
-    @AppStorage("cleaner.menuBarEnabled") private var menuBarEnabled = true
+    private var appSettings = AppSettings.shared
 #endif
 
     var body: some View {
@@ -47,7 +47,10 @@ struct SettingsView: View {
 
 #if os(macOS)
             Section {
-                Toggle("Show storage and memory in the menu bar", isOn: $menuBarEnabled)
+                Toggle("Show storage and memory in the menu bar", isOn: Binding(
+                    get: { appSettings.menuBarEnabled },
+                    set: { appSettings.menuBarEnabled = $0 }
+                ))
             } header: {
                 Text("Menu bar")
             } footer: {

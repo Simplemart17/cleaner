@@ -5,15 +5,45 @@ import AppKit
 /// Cheap, always-on stats for the menu bar. Deliberately avoids anything
 /// expensive (no `ps`, no directory walks) — this refreshes forever in the
 /// background, so it only reads volume capacity and Mach memory counters.
+///
+/// Refreshing is driven by a timer this object owns, never by a `.task` on a
+/// view that displays it. Mutating state the menu-bar label reads, from a
+/// task the label owns, re-creates that task on every update: the status item
+/// rebuilds, the task restarts, it mutates again — an infinite scene-rebuild
+/// loop that pins a core at 100%.
 @MainActor
 @Observable
 final class MenuBarStats {
-    var storage: StorageSnapshot?
-    var memory = MemorySnapshot(totalBytes: 0)
+    private(set) var storage: StorageSnapshot?
+    private(set) var memory = MemorySnapshot(totalBytes: 0)
+
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var lastRefresh = Date.distantPast
+
+    init() {
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    deinit { timer?.invalidate() }
 
     func refresh() {
-        storage = StorageSnapshot.current()
-        memory = SystemStats.memorySnapshot()
+        lastRefresh = .now
+        let newStorage = StorageSnapshot.current()
+        let newMemory = SystemStats.memorySnapshot()
+        // Assigning an identical value still notifies observers and rebuilds
+        // the status item, so only publish genuine changes.
+        if newStorage != storage { storage = newStorage }
+        if newMemory != memory { memory = newMemory }
+    }
+
+    /// Used when the popover opens. Rate-limited so that the rebuild it
+    /// triggers cannot cause it to fire again.
+    func refreshIfStale(maxAge: TimeInterval = 5) {
+        guard Date().timeIntervalSince(lastRefresh) > maxAge else { return }
+        refresh()
     }
 }
 
@@ -43,7 +73,11 @@ struct MenuBarLabel: View {
 struct MenuBarContent: View {
     var stats: MenuBarStats
     var trend = StorageTrend.shared
-    @Environment(\.openWindow) private var openWindow
+    // Deliberately NOT @Environment(\.openWindow): reading it inside a
+    // MenuBarExtra makes this content depend on the scene list, while
+    // updating the status item changes that list — a cycle that re-runs the
+    // whole scene graph forever and pins a core at 100%. AppKit activation
+    // does the same job with no dependency on scene state.
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -87,7 +121,13 @@ struct MenuBarContent: View {
 
             Button {
                 NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "main")
+                // Raise the existing window; if the user closed it, ask
+                // AppKit to re-open via the standard reopen path.
+                if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                    window.makeKeyAndOrderFront(nil)
+                } else {
+                    NSApp.sendAction(#selector(NSApplication.newWindowForTab(_:)), to: nil, from: nil)
+                }
             } label: {
                 Label("Open Cleaner", systemImage: "sparkles")
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -104,14 +144,9 @@ struct MenuBarContent: View {
         }
         .padding(14)
         .frame(width: 260)
-        .task {
-            // Refresh while the popover is open; the app-level loop keeps the
-            // label itself current.
-            while !Task.isCancelled {
-                stats.refresh()
-                try? await Task.sleep(for: .seconds(3))
-            }
-        }
+        // Rate-limited and one-shot: a loop here would mutate state the menu
+        // bar label reads and spin the scene graph.
+        .onAppear { stats.refreshIfStale() }
     }
 }
 #endif

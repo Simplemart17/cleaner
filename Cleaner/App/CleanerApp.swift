@@ -16,7 +16,8 @@ struct CleanerApp: App {
     @State private var uninstaller = AppUninstaller()
     @State private var maintenance = MaintenanceService()
     @State private var menuBarStats = MenuBarStats()
-    @AppStorage("cleaner.menuBarEnabled") private var menuBarEnabled = true
+    // Not @AppStorage — see AppSettings for why that spins the scene graph.
+    @State private var settings = AppSettings.shared
 #endif
 
 #if os(macOS)
@@ -27,17 +28,16 @@ struct CleanerApp: App {
         }
         .windowResizability(.contentMinSize)
 
-        MenuBarExtra(isInserted: $menuBarEnabled) {
+        MenuBarExtra(isInserted: Binding(
+            get: { settings.menuBarEnabled },
+            set: { settings.menuBarEnabled = $0 }
+        )) {
             MenuBarContent(stats: menuBarStats)
         } label: {
+            // No .task here: MenuBarStats drives its own refresh. Mutating
+            // the stats from a task owned by this label restarts the task on
+            // every update and spins the scene graph forever.
             MenuBarLabel(stats: menuBarStats)
-                .task {
-                    // Cheap counters only — safe to refresh indefinitely.
-                    while !Task.isCancelled {
-                        menuBarStats.refresh()
-                        try? await Task.sleep(for: .seconds(60))
-                    }
-                }
         }
         .menuBarExtraStyle(.window)
     }

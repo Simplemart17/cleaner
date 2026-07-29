@@ -114,10 +114,15 @@ struct DashboardView: View {
     // MARK: Recommendations
 
     private struct Recommendation: Identifiable {
-        let id = UUID()
         let icon: String
         let text: String
         let destination: AppSection
+        /// Derived from content, never a fresh UUID. `recommendations` is a
+        /// computed property, so a generated id would differ on every body
+        /// evaluation; ForEach would treat the rows as brand new each pass,
+        /// rebuild them, and that rebuild would schedule another pass —
+        /// pinning a core at 100% for as long as any recommendation shows.
+        var id: String { "\(destination.rawValue)-\(icon)" }
     }
 
     private var recommendations: [Recommendation] {

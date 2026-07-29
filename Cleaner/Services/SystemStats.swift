@@ -6,7 +6,7 @@ import os
 
 /// Memory and load statistics. On macOS this reads Mach host statistics for a
 /// full breakdown; on iOS only coarse, sandbox-permitted values are available.
-struct MemorySnapshot {
+struct MemorySnapshot: Equatable {
     var totalBytes: UInt64
     var freeBytes: UInt64 = 0
     var activeBytes: UInt64 = 0

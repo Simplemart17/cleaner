@@ -1,7 +1,7 @@
 import Foundation
 
 /// A point-in-time snapshot of the boot volume's storage.
-struct StorageSnapshot {
+struct StorageSnapshot: Equatable {
     var total: Int64
     var available: Int64
 
