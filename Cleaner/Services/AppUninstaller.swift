@@ -12,6 +12,26 @@ struct InstalledApp: Identifiable {
     var id: URL { url }
 }
 
+/// Leftover data whose owning app is no longer installed anywhere.
+struct OrphanRemnant: Identifiable {
+    let url: URL
+    /// The reverse-DNS identifier the folder/file is named after.
+    let bundleID: String
+    let kind: String
+    let bytes: Int64
+    let lastUsed: Date
+    var id: URL { url }
+
+    var ageDescription: String {
+        let days = Int(Date().timeIntervalSince(lastUsed) / 86400)
+        if days < 1 { return "modified today" }
+        if days < 30 { return "\(days) day\(days == 1 ? "" : "s") old" }
+        if days < 365 { return "\(days / 30) month\(days / 30 == 1 ? "" : "s") old" }
+        let years = days / 365
+        return "\(years) year\(years == 1 ? "" : "s") old"
+    }
+}
+
 struct AppRemnant: Identifiable {
     let url: URL
     /// What this is — "Caches", "Preferences", "Launch agent"…
@@ -37,6 +57,11 @@ final class AppUninstaller {
     var uninstalling = false
     var lastError: String?
     var lastMessage: String?
+
+    /// Reverse pass: leftovers from apps that are already gone.
+    var orphans: [OrphanRemnant] = []
+    var scanningOrphans = false
+    var orphanBytes: Int64 { orphans.map(\.bytes).reduce(0, +) }
 
     /// Directories user-level remnants must live under to be deletable —
     /// a wrong match outside these can never be touched.
@@ -83,6 +108,226 @@ final class AppUninstaller {
 
     func runningApplication(bundleID: String) -> NSRunningApplication? {
         NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == bundleID }
+    }
+
+    // MARK: - Reverse uninstall (leftovers from deleted apps)
+
+    func scanOrphans() async {
+        guard !scanningOrphans else { return }
+        scanningOrphans = true
+        lastError = nil
+        let exclusions = Exclusions.shared.snapshot()
+
+        // Three phases, so NSWorkspace is only ever touched on the main actor
+        // and expensive directory sizing only runs for genuine orphans.
+        // 1. Enumerate candidates and installed identifiers off the main actor.
+        let scan = await Task.detached(priority: .userInitiated) {
+            (candidates: Self.orphanCandidates(exclusions: exclusions),
+             installed: Self.installedBundleIDs())
+        }.value
+
+        // 2. Decide ownership here — Launch Services is the authority, and it
+        //    finds apps nested where a directory scan never would.
+        let unowned = scan.candidates.filter { candidate in
+            !Self.isOwned(candidate.bundleID, installed: scan.installed)
+        }
+
+        // 3. Size only what survived.
+        let measured = await Task.detached(priority: .userInitiated) {
+            Self.measure(unowned)
+        }.value
+
+        orphans = measured
+        scanningOrphans = false
+    }
+
+    /// Launch Services resolves identifiers to apps anywhere on disk —
+    /// including bundles nested inside other apps and frameworks, which a
+    /// folder scan misses. Must run on the main actor.
+    private static func isOwned(_ bundleID: String, installed: Set<String>) -> Bool {
+        if installed.contains(bundleID) { return true }
+        // Helpers and extensions live under their app's namespace.
+        if installed.contains(where: { bundleID.hasPrefix($0 + ".") }) { return true }
+        // Anything Apple ships, whether or not it has a visible .app.
+        if bundleID == "com.apple" || bundleID.hasPrefix("com.apple.") { return true }
+        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) != nil { return true }
+        return false
+    }
+
+    /// Moves selected leftovers to the Trash (never permanent) and logs them
+    /// so they can be put back from History.
+    @discardableResult
+    func removeOrphans(_ selection: [OrphanRemnant]) async -> Int64 {
+        guard !uninstalling else { return 0 }
+        uninstalling = true
+        defer { uninstalling = false }
+
+        let outcome = await Task.detached(priority: .userInitiated) {
+            () -> (freed: Int64, removed: Set<URL>, items: [HistoryItem], failures: [String]) in
+            var freed: Int64 = 0
+            var removed = Set<URL>()
+            var items: [HistoryItem] = []
+            var failures: [String] = []
+            for orphan in selection {
+                let result = TrashService.trash(orphan.url)
+                if result.ok {
+                    freed += orphan.bytes
+                    removed.insert(orphan.url)
+                    items.append(HistoryItem(
+                        originalPath: orphan.url.path,
+                        trashedPath: result.trashedURL?.path,
+                        permanent: result.permanent
+                    ))
+                } else {
+                    failures.append(orphan.url.lastPathComponent)
+                }
+            }
+            return (freed, removed, items, failures)
+        }.value
+
+        if !outcome.failures.isEmpty {
+            lastError = "Couldn't remove: \(outcome.failures.prefix(3).joined(separator: ", "))"
+        }
+        if !outcome.items.isEmpty {
+            CleanupHistory.shared.record(
+                tool: "Leftover Files",
+                summary: "Removed \(outcome.items.count) leftovers from uninstalled apps",
+                freed: outcome.freed, items: outcome.items
+            )
+        }
+        orphans.removeAll { outcome.removed.contains($0.url) }
+        return outcome.freed
+    }
+
+    /// Every bundle identifier found by scanning the standard app locations.
+    /// Read with PropertyListSerialization (thread-safe) so this can run off
+    /// the main actor.
+    nonisolated private static func installedBundleIDs() -> Set<String> {
+        var ids = Set<String>()
+        let fm = FileManager.default
+        let roots = [
+            URL(fileURLWithPath: "/Applications"),
+            URL(fileURLWithPath: "/Applications/Utilities"),
+            URL(fileURLWithPath: "/System/Applications"),
+            URL(fileURLWithPath: "/System/Applications/Utilities"),
+            URL(fileURLWithPath: "/System/Library/CoreServices"),
+            fm.homeDirectoryForCurrentUser.appending(path: "Applications"),
+        ]
+        for root in roots {
+            let children = (try? fm.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+            )) ?? []
+            for child in children where child.pathExtension == "app" {
+                let plistURL = child.appending(path: "Contents/Info.plist")
+                guard let data = try? Data(contentsOf: plistURL),
+                      let info = try? PropertyListSerialization.propertyList(
+                          from: data, format: nil) as? [String: Any],
+                      let id = info["CFBundleIdentifier"] as? String else { continue }
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
+    /// A leftover counts as orphaned only when its name is a well-formed
+    /// reverse-DNS bundle ID that no installed app claims — directly or as a
+    /// parent namespace. Folders named after a product ("Google", "Code") are
+    /// deliberately NOT flagged: they're shared by vendors and frameworks, and
+    /// a false positive there costs real user data.
+    /// A candidate leftover, before ownership has been decided.
+    struct OrphanCandidate {
+        let url: URL
+        let bundleID: String
+        let kind: String
+    }
+
+    nonisolated private static func orphanCandidates(
+        exclusions: ExclusionSnapshot
+    ) -> [OrphanCandidate] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var results: [OrphanCandidate] = []
+
+        func looksLikeBundleID(_ name: String) -> Bool {
+            // Reverse-DNS with at least three components, so a product-named
+            // folder ("Google") can never qualify.
+            guard name.split(separator: ".").count >= 3, !name.hasPrefix(".") else { return false }
+            let allowed = CharacterSet(charactersIn:
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-")
+            return name.unicodeScalars.allSatisfy(allowed.contains)
+        }
+
+        let locations: [(path: String, kind: String, stripExtension: Bool)] = [
+            ("Library/Application Support", "App Support", false),
+            ("Library/Caches", "Caches", false),
+            ("Library/Containers", "Container", false),
+            ("Library/HTTPStorages", "HTTP storage", true),
+            ("Library/WebKit", "WebKit data", false),
+            ("Library/Saved Application State", "Saved state", true),
+            ("Library/Preferences", "Preferences", true),
+            ("Library/Application Scripts", "App scripts", false),
+            ("Library/Logs", "Logs", false),
+        ]
+
+        for location in locations {
+            let parent = home.appending(path: location.path)
+            let children = (try? fm.contentsOfDirectory(
+                at: parent, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+            )) ?? []
+            for child in children {
+                if exclusions.isExcluded(child) { continue }
+                let name = location.stripExtension
+                    ? child.deletingPathExtension().lastPathComponent
+                    : child.lastPathComponent
+                guard looksLikeBundleID(name) else { continue }
+                results.append(OrphanCandidate(url: child, bundleID: name, kind: location.kind))
+            }
+        }
+
+        // Launch agents whose program no longer exists are pure dead weight —
+        // launchd still tries to start them at every login.
+        let agents = home.appending(path: "Library/LaunchAgents")
+        for child in (try? fm.contentsOfDirectory(
+            at: agents, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        )) ?? [] where child.pathExtension == "plist" {
+            if exclusions.isExcluded(child) { continue }
+            guard let data = try? Data(contentsOf: child),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
+                    as? [String: Any] else { continue }
+            let label = (plist["Label"] as? String)
+                ?? child.deletingPathExtension().lastPathComponent
+            let program = (plist["Program"] as? String)
+                ?? (plist["ProgramArguments"] as? [String])?.first
+            // Only flag when the executable is genuinely missing — that's
+            // unambiguous, unlike guessing from the label alone.
+            guard let program, !program.isEmpty,
+                  !fm.fileExists(atPath: program),
+                  !label.hasPrefix("com.apple.") else { continue }
+            results.append(OrphanCandidate(
+                url: child, bundleID: label, kind: "Broken launch agent"
+            ))
+        }
+
+        return results
+    }
+
+    /// Sizes the confirmed orphans. Runs off the main actor — a container can
+    /// hold tens of gigabytes and takes real time to walk.
+    nonisolated private static func measure(_ candidates: [OrphanCandidate]) -> [OrphanRemnant] {
+        var results: [OrphanRemnant] = []
+        for candidate in candidates {
+            let size = CacheScanner.directorySize(candidate.url)
+            // Broken launch agents matter regardless of their trivial size.
+            let isLaunchAgent = candidate.kind == "Broken launch agent"
+            guard isLaunchAgent || size > 1024 * 1024 else { continue }
+            let modified = (try? candidate.url.resourceValues(
+                forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            results.append(OrphanRemnant(
+                url: candidate.url, bundleID: candidate.bundleID, kind: candidate.kind,
+                bytes: max(size, 1), lastUsed: modified
+            ))
+        }
+        return results.sorted { $0.bytes > $1.bytes }
     }
 
     /// Returns bytes freed, or nil if another uninstall is running.

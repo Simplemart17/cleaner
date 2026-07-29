@@ -15,6 +15,12 @@ One shared codebase, two targets:
 | Caches, logs, Xcode junk, old device backups, Trash | — | ✅ |
 | System Data breakdown — TM local snapshots, container/Electron caches, temp, unified logs, VM images | — | ✅ |
 | App uninstaller — removes an app plus every remnant (containers, prefs, caches, launch items, receipts) | — | ✅ |
+| **Leftover finder** — data from apps you already deleted (reverse uninstall) | — | ✅ |
+| **Video compression** — shrink big videos instead of deleting them | ✅ | ✅ |
+| **Storage trend** — how fast you're filling up and roughly when you run out | ✅ | ✅ |
+| **Menu-bar readout** — free space and memory pressure at a glance | — | ✅ |
+| **Scheduled scans + low-storage alerts** | — | ✅ |
+| **Diagnostics** — runs every system tool and reports what actually happened | ✅ | ✅ |
 | Developer caches (npm, Gradle, Maven, cargo, Go, CocoaPods, Homebrew…) | — | ✅ |
 | Startup items — launchd agents/daemons **+ modern SMAppService/BTM login items**, non-destructive enable/disable | — | ✅ |
 | **Maintenance** — flush DNS, rebuild Launch Services, reindex Spotlight, run periodic scripts | — | ✅ |

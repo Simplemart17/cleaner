@@ -6,8 +6,179 @@ struct UninstallAppsView: View {
     @Environment(AppUninstaller.self) private var uninstaller
     @State private var search = ""
     @State private var sheetApp: InstalledApp?
+    @State private var mode: Mode = .installed
+    @State private var selectedOrphans = Set<URL>()
+    @State private var confirmingOrphanRemoval = false
+
+    enum Mode: String, CaseIterable, Identifiable {
+        case installed = "Installed Apps"
+        case leftovers = "Leftovers"
+        var id: String { rawValue }
+    }
 
     var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $mode) {
+                ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            switch mode {
+            case .installed: installedContent
+            case .leftovers: leftoversContent
+            }
+        }
+        .navigationTitle("Uninstall Apps")
+        .toolbar {
+            if mode == .installed, !uninstaller.apps.isEmpty {
+                ToolbarItem(placement: .automatic) {
+                    Button("Rescan", systemImage: "arrow.clockwise") {
+                        Task { await uninstaller.scanApps() }
+                    }
+                }
+            } else if mode == .leftovers, !uninstaller.orphans.isEmpty {
+                ToolbarItem(placement: .automatic) {
+                    Button("Rescan", systemImage: "arrow.clockwise") {
+                        selectedOrphans.removeAll()
+                        Task { await uninstaller.scanOrphans() }
+                    }
+                }
+            }
+        }
+        .sheet(item: $sheetApp) { app in
+            UninstallSheet(app: app)
+        }
+        .alert("Couldn't finish uninstalling", isPresented: errorBinding) {
+            Button("OK") { uninstaller.lastError = nil }
+        } message: {
+            Text(uninstaller.lastError ?? "")
+        }
+        .confirmationDialog(
+            "Remove \(selectedOrphans.count) leftover items?",
+            isPresented: $confirmingOrphanRemoval,
+            titleVisibility: .visible
+        ) {
+            Button("Move to Trash — free \(Format.bytes(selectedOrphanBytes))", role: .destructive) {
+                removeSelectedOrphans()
+            }
+        } message: {
+            Text("These belong to apps that are no longer installed. Everything moves to the Trash and can be put back from History.")
+        }
+    }
+
+    // MARK: - Leftovers (reverse uninstall)
+
+    @ViewBuilder
+    private var leftoversContent: some View {
+        if uninstaller.scanningOrphans {
+            VStack(spacing: 14) {
+                ProgressView()
+                Text("Looking for data left behind by apps you've deleted…")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if uninstaller.orphans.isEmpty {
+            EmptyState(
+                icon: "questionmark.folder",
+                title: "Find leftovers from deleted apps",
+                message: "Dragging an app to the Trash leaves its caches, preferences and containers behind — sometimes for years. This finds data whose owning app is no longer installed anywhere on your Mac."
+            ) {
+                ScanButton(title: "Scan for Leftovers", systemImage: "sparkle.magnifyingglass") {
+                    Task { await uninstaller.scanOrphans() }
+                }
+            }
+        } else {
+            List {
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(uninstaller.orphans.count) leftovers • \(Format.bytes(uninstaller.orphanBytes))")
+                                .font(.headline)
+                            Text("Every item here is named after an app identifier that no installed app claims.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Select all") {
+                            selectedOrphans = Set(uninstaller.orphans.map(\.id))
+                        }
+                        .font(.subheadline)
+                    }
+                    .padding(.vertical, 2)
+                    Text("Folders named after a product rather than an identifier (\"Google\", \"Adobe\") are deliberately not listed — vendors share them, so removing one can take a still-installed app's data with it.")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                Section {
+                    ForEach(uninstaller.orphans) { orphan in
+                        orphanRow(orphan)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if !selectedOrphans.isEmpty {
+                    DeleteBar(
+                        count: selectedOrphans.count,
+                        bytes: selectedOrphanBytes,
+                        noun: "leftovers",
+                        verb: "Move to Trash"
+                    ) {
+                        confirmingOrphanRemoval = true
+                    }
+                    .disabled(uninstaller.uninstalling)
+                }
+            }
+        }
+    }
+
+    private func orphanRow(_ orphan: OrphanRemnant) -> some View {
+        let isSelected = selectedOrphans.contains(orphan.id)
+        return HStack(spacing: 10) {
+            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                .font(.title3)
+                .foregroundStyle(isSelected ? Theme.accent : Color.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(orphan.bundleID).lineLimit(1).truncationMode(.middle)
+                Text("\(orphan.kind) • \(orphan.ageDescription) • \(orphan.url.deletingLastPathComponent().path)")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            Text(Format.bytes(orphan.bytes))
+                .font(.subheadline.weight(.semibold)).monospacedDigit()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isSelected { selectedOrphans.remove(orphan.id) }
+            else { selectedOrphans.insert(orphan.id) }
+        }
+        .contextMenu {
+            Button("Reveal in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([orphan.url])
+            }
+        }
+    }
+
+    private var selectedOrphanBytes: Int64 {
+        uninstaller.orphans.filter { selectedOrphans.contains($0.id) }
+            .map(\.bytes).reduce(0, +)
+    }
+
+    private func removeSelectedOrphans() {
+        let items = uninstaller.orphans.filter { selectedOrphans.contains($0.id) }
+        Task {
+            let freed = await uninstaller.removeOrphans(items)
+            CleanupLedger.shared.record(freed: freed)
+            selectedOrphans.removeAll()
+        }
+    }
+
+    // MARK: - Installed apps
+
+    @ViewBuilder
+    private var installedContent: some View {
         Group {
             if uninstaller.scanningApps {
                 VStack(spacing: 14) {
@@ -30,24 +201,6 @@ struct UninstallAppsView: View {
             } else {
                 appList
             }
-        }
-        .navigationTitle("Uninstall Apps")
-        .toolbar {
-            if !uninstaller.apps.isEmpty {
-                ToolbarItem(placement: .automatic) {
-                    Button("Rescan", systemImage: "arrow.clockwise") {
-                        Task { await uninstaller.scanApps() }
-                    }
-                }
-            }
-        }
-        .sheet(item: $sheetApp) { app in
-            UninstallSheet(app: app)
-        }
-        .alert("Couldn't finish uninstalling", isPresented: errorBinding) {
-            Button("OK") { uninstaller.lastError = nil }
-        } message: {
-            Text(uninstaller.lastError ?? "")
         }
     }
 

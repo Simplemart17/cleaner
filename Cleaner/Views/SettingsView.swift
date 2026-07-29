@@ -6,13 +6,54 @@ import UniformTypeIdentifiers
 /// silently come up empty.
 struct SettingsView: View {
     var exclusions = Exclusions.shared
+    @Environment(ScheduleService.self) private var schedule
     @State private var pickingItem = false
 #if os(macOS)
     @State private var fullDiskAccess = true
+    @AppStorage("cleaner.menuBarEnabled") private var menuBarEnabled = true
 #endif
 
     var body: some View {
-        List {
+        @Bindable var schedule = schedule
+        return List {
+            Section {
+                Picker("Automatic scan", selection: $schedule.frequency) {
+                    ForEach(ScheduleService.Frequency.allCases) { Text($0.title).tag($0) }
+                }
+                if schedule.frequency != .off {
+                    Toggle("Also clean safe junk automatically", isOn: $schedule.autoClean)
+                    Text(schedule.autoClean
+                        ? "Rebuildable caches are removed without asking. Photos, files and system data are never touched automatically."
+                        : "Scans and tells you what it found — nothing is deleted without you.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(schedule.nextRunDescription)
+                        .font(.caption).foregroundStyle(.tertiary)
+                    if let summary = schedule.lastRunSummary, let last = schedule.lastRun {
+                        Text("Last run \(last.formatted(.relative(presentation: .named))): \(summary)")
+                            .font(.caption).foregroundStyle(.tertiary)
+                    }
+                }
+                Toggle("Notify me about low storage and results", isOn: $schedule.notificationsEnabled)
+                if schedule.notificationsEnabled && !schedule.notificationsAuthorized {
+                    Label("macOS hasn't granted notification permission to this build.",
+                          systemImage: "bell.slash")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Automation")
+            } footer: {
+                Text("Scheduled runs happen while Cleaner is open — it never runs in the background when quit.")
+            }
+
+#if os(macOS)
+            Section {
+                Toggle("Show storage and memory in the menu bar", isOn: $menuBarEnabled)
+            } header: {
+                Text("Menu bar")
+            } footer: {
+                Text("A compact readout of free space and memory pressure, with a shortcut back into the app.")
+            }
+#endif
 #if os(macOS)
             Section {
                 permissionRow(

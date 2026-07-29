@@ -18,6 +18,7 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 heroCard
+                StorageTrendCard()
                 StorageBreakdownCard(scanner: storageCategory)
 #if os(macOS)
                 memoryCard

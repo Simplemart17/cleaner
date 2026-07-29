@@ -5,6 +5,13 @@ struct PhotosView: View {
     @Environment(PhotoScanner.self) private var scanner
     @State private var selected = Set<String>()
     @State private var confirmingDelete = false
+    /// Non-nil while the compression sheet is open.
+    @State private var compressTargets: [LargeMediaItem]?
+
+    /// Large videos the user has ticked, if any.
+    private var selectedLargeVideos: [LargeMediaItem] {
+        scanner.largeVideos.filter { selected.contains($0.asset.localIdentifier) }
+    }
 
     var body: some View {
         Group {
@@ -79,6 +86,18 @@ struct PhotosView: View {
         } message: {
             Text(scanner.lastError ?? "")
         }
+        .sheet(item: Binding(
+            get: { compressTargets.map { CompressionRequest(items: $0) } },
+            set: { if $0 == nil { compressTargets = nil } }
+        )) { request in
+            CompressVideosSheet(items: request.items, scanner: scanner)
+        }
+    }
+
+    /// Wrapper so an array can drive `.sheet(item:)`.
+    private struct CompressionRequest: Identifiable {
+        let id = UUID()
+        let items: [LargeMediaItem]
     }
 
     private var errorBinding: Binding<Bool> {
@@ -180,8 +199,23 @@ struct PhotosView: View {
                         if !scanner.largeVideos.isEmpty {
                             mediaSection(
                                 title: "Large videos (100 MB+)",
-                                items: scanner.largeVideos
+                                items: scanner.largeVideos,
+                                caption: "Compress these to keep the memory and reclaim most of the space."
                             )
+                            Button {
+                                compressTargets = selectedLargeVideos.isEmpty
+                                    ? scanner.largeVideos
+                                    : selectedLargeVideos
+                            } label: {
+                                Label(
+                                    selectedLargeVideos.isEmpty
+                                        ? "Compress all \(scanner.largeVideos.count) large videos…"
+                                        : "Compress \(selectedLargeVideos.count) selected video\(selectedLargeVideos.count == 1 ? "" : "s")…",
+                                    systemImage: "arrow.down.right.and.arrow.up.left"
+                                )
+                                .font(.subheadline.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
                         }
                     }
                     .padding()

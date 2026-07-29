@@ -18,6 +18,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
 #endif
     case system
     case history
+    case diagnostics
     case settings
 
     var id: String { rawValue }
@@ -41,6 +42,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
 #endif
         case .system: return "Performance"
         case .history: return "History"
+        case .diagnostics: return "Diagnostics"
         case .settings: return "Settings"
         }
     }
@@ -64,6 +66,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable {
 #endif
         case .system: return "cpu"
         case .history: return "clock.arrow.circlepath"
+        case .diagnostics: return "stethoscope"
         case .settings: return "gearshape"
         }
     }
@@ -101,6 +104,7 @@ struct ContentView: View {
                 }
                 Section {
                     row(.history)
+                    row(.diagnostics)
                     row(.settings)
                 }
             }
@@ -145,6 +149,7 @@ struct ContentView: View {
 #endif
         case .system: SystemView()
         case .history: HistoryView()
+        case .diagnostics: DiagnosticsView()
         case .settings: SettingsView()
         }
     }
